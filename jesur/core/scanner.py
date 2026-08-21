@@ -3,13 +3,14 @@ import tempfile
 import re
 import hashlib
 import secrets
+import unicodedata
 from datetime import datetime
 import time
 from io import BytesIO
 from typing import Optional, Dict, List, Any, Set, Tuple
 
 from jesur.core import context
-from jesur.core.context import scan_status, shutdown_flag
+from jesur.core.context import scan_status, shutdown_flag, worker_should_stop, update_partial_snapshot
 from jesur.core.connection import connection_pool, retry_on_failure, check_port
 from jesur.core.analyzer import (
     get_file_type,
@@ -17,6 +18,7 @@ from jesur.core.analyzer import (
     TEXT_EXTENSIONS_FOR_CONTENT_SCAN,
 )
 from jesur.utils.common import Colors, print_section, print_finding, normalize_smb_path, verbose_print, quiet_print
+from jesur.utils.errors import compact_exception_message
 
 # Import constants
 from jesur.core.constants import (
@@ -207,6 +209,7 @@ SENSITIVE_FILENAMES = {
     
     # Windows Credentials
     'Credentials.xml': 'Windows Credential Manager',
+    'NTUSER.DAT': 'Windows Registry Hive',
     
     # System Files
     'passwd': 'Password File',
@@ -287,6 +290,7 @@ SENSITIVE_PATH_PATTERNS = (
     (re.compile(r'(?i)(^|\\)(prod|production|stage|staging|dev|development|test)\.env$'), 'Environment Secrets File'),
     (re.compile(r'(?i)(^|\\)(id_rsa|id_dsa|id_ecdsa|id_ed25519)(\..*)?$'), 'SSH Private Key'),
     (re.compile(r'(?i)(^|\\)windows\\system32\\config\\(sam|system|security)$'), 'Windows Registry Hive'),
+    (re.compile(r'(?i)(^|\\)ntuser\.dat$'), 'Windows Registry Hive'),
     (re.compile(r'(?i)(^|\\)(lsass|memory|process)\.dmp$'), 'Memory Dump File'),
     (re.compile(r'(?i)(^|\\)(ntds\.dit|ntds\.dit\.bak)$'), 'Active Directory Database'),
     (re.compile(r'(?i)(^|\\)(unattend|autounattend|sysprep)\.(xml|inf)$'), 'Windows Deployment Secrets'),
@@ -298,6 +302,16 @@ BINARY_EXTENSIONS = {
     '.efi', '.rom', '.so', '.dylib', '.o', '.obj', '.lib', '.a', '.pyc', '.pyo', 
     '.pyd', '.ko', '.class', '.jar', '.war', '.ear', '.iso', '.img', '.vhd', '.vmdk', 
     '.qcow2', '.vdi', '.mui'
+}
+
+# Compiler/SDK sources collide with credential tokens (credentialprovider.h).
+SOURCE_AND_SDK_EXTENSIONS = {
+    '.h', '.hpp', '.hh', '.c', '.cc', '.cpp', '.cxx', '.cs', '.def', '.s', '.asm',
+    '.java', '.go', '.rs', '.m', '.mm',
+}
+
+_ACCESS_ERROR_TYPES = {
+    'OperationFailure', 'NotReadyError', 'SMBTimeout', 'NotConnectedError',
 }
 
 # Shares that must never be scanned regardless of CLI/config.
@@ -334,6 +348,10 @@ _PASSWORD_FILENAME_UI_SUFFIXES = frozenset({
     'flow', 'wizard', 'modal', 'dialog', 'validator', 'criteria', 'score', 'complexity',
     'expiry', 'history', 'expired', 'lock', 'unlock', 'change',
 })
+_PASSWORD_FILENAME_PREFIXES = ('password', 'passwd', 'parola', 'sifre')
+_PASSWORD_FILENAME_TOKENS = frozenset({
+    'password', 'passwords', 'passwd', 'pwd', 'parola', 'parolalar', 'sifre', 'sifreler',
+})
 
 _ARCHIVE_EXTENSIONS = frozenset({
     '.zip', '.7z', '.rar', '.tar', '.gz', '.tgz', '.bz2', '.xz',
@@ -345,25 +363,40 @@ _BACKUP_EXTENSIONS = _ARCHIVE_EXTENSIONS | frozenset({
 })
 
 
-def _compact_exception_message(exc: Exception) -> str:
-    """
-    Build a short, single-line exception message.
-    Prevent multiline SMB packet dumps from being printed.
-    """
-    exc_type = type(exc).__name__
-    raw_msg = str(exc).strip()
-    if not raw_msg:
-        return exc_type
-    first_line = raw_msg.splitlines()[0].strip()
-    if len(first_line) > 200:
-        first_line = first_line[:197] + "..."
-    return f"{exc_type}: {first_line}"
-
-
 def _filename_stem_tokens(filename_lower: str) -> List[str]:
     """Split filename stem into segments (underscores, dots, hyphens, slashes)."""
     stem, _ = os.path.splitext(filename_lower)
     return [p for p in re.split(r'[-_.\s/\\]+', stem) if p]
+
+
+def _fold_filename_token(token: str) -> str:
+    """Fold marks so password-file stems still match after Latin extras."""
+    folded = ''.join(
+        character
+        for character in unicodedata.normalize('NFKD', token)
+        if not unicodedata.combining(character)
+    )
+    return folded.replace('\u0131', 'i').replace('\u0130', 'i').lower()
+
+
+def _is_access_or_transport_error(exc: BaseException) -> bool:
+    """True for permission denials and expected SMB transport failures."""
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError, PermissionError)):
+        return True
+    return type(exc).__name__ in _ACCESS_ERROR_TYPES
+
+
+def _sensitive_type_for_file(filename: str, display_path: str, file_extension: str) -> Optional[str]:
+    """Classify a remote file using path, exact name, extension, then keywords."""
+    filename_lower = filename.lower()
+    sensitive_type = _match_sensitive_path(display_path or '') or _lookup_sensitive_filename(filename)
+    if sensitive_type:
+        return sensitive_type
+    if file_extension in SENSITIVE_EXTENSIONS and not _is_known_benign_filename(filename_lower):
+        return SENSITIVE_EXTENSIONS[file_extension]
+    if file_extension in BINARY_EXTENSIONS or file_extension in SOURCE_AND_SDK_EXTENSIONS:
+        return None
+    return _match_sensitive_keyword_filename(filename_lower)
 
 
 def _is_known_benign_filename(filename_lower: str) -> bool:
@@ -399,7 +432,7 @@ def _match_sensitive_keyword_filename(filename_lower: str) -> Optional[str]:
     Match sensitive filename keywords as distinct tokens or delimited phrases,
     not as substrings inside unrelated words (e.g. FXSAPI.DLL must not match 'api').
     """
-    tokens = _filename_stem_tokens(filename_lower)
+    tokens = [_fold_filename_token(token) for token in _filename_stem_tokens(filename_lower)]
     if not tokens:
         return None
     _, ext = os.path.splitext(filename_lower)
@@ -410,7 +443,7 @@ def _match_sensitive_keyword_filename(filename_lower: str) -> Optional[str]:
             return None
 
     for t in tokens:
-        if t.startswith('password') or t.startswith('passwd'):
+        if t in _PASSWORD_FILENAME_TOKENS or t.startswith(_PASSWORD_FILENAME_PREFIXES):
             return 'Password File'
 
     for t in tokens:
@@ -424,7 +457,7 @@ def _match_sensitive_keyword_filename(filename_lower: str) -> Optional[str]:
             return 'Credential File'
         if t.startswith('cred_') or t.endswith('_cred'):
             return 'Credential File'
-        if t.startswith('credential') or t.endswith('credential') or t.endswith('credentials'):
+        if t.endswith('credential') or t.endswith('credentials'):
             return 'Credential File'
 
     for t in tokens:
@@ -501,10 +534,11 @@ def check_share_permissions(
             permissions['read'] = True
             verbose_print(f"\t\t[+] Read permission granted for {share_name}")
             local_stats['readable_shares'] += 1
-        except (ConnectionError, TimeoutError, OSError) as e:
-            verbose_print(f"\t\t[-] No read permission for {share_name}: {type(e).__name__}")
         except Exception as e:
-            verbose_print(f"\t\t[-] Error checking read permission for {share_name}: {type(e).__name__}")
+            if _is_access_or_transport_error(e):
+                verbose_print(f"\t\t[-] No read permission for {share_name}: {type(e).__name__}")
+            else:
+                verbose_print(f"\t\t[-] Error checking read permission for {share_name}: {type(e).__name__}")
             
         # Check write permission
         if permissions['read']:
@@ -524,14 +558,16 @@ def check_share_permissions(
                         conn.deleteFiles(share_name, test_file_path, timeout=timeout)
                         verbose_print(f"\t\t[+] Write permission granted for {share_name}")
                         local_stats['writable_shares'] += 1
-                    except (ConnectionError, TimeoutError, OSError, PermissionError) as e:
-                        verbose_print(f"\t\t[-] No write permission for {share_name}: {type(e).__name__}")
                     except Exception as e:
-                        verbose_print(f"\t\t[-] Error checking write permission for {share_name}: {type(e).__name__}")
-            except (ConnectionError, TimeoutError, OSError) as e:
-                verbose_print(f"\t\t[-] No write permission for {share_name}: {type(e).__name__}")
+                        if _is_access_or_transport_error(e):
+                            verbose_print(f"\t\t[-] No write permission for {share_name}: {type(e).__name__}")
+                        else:
+                            verbose_print(f"\t\t[-] Error checking write permission for {share_name}: {type(e).__name__}")
             except Exception as e:
-                verbose_print(f"\t\t[-] Error checking write permission for {share_name}: {type(e).__name__}")
+                if _is_access_or_transport_error(e):
+                    verbose_print(f"\t\t[-] No write permission for {share_name}: {type(e).__name__}")
+                else:
+                    verbose_print(f"\t\t[-] Error checking write permission for {share_name}: {type(e).__name__}")
     except Exception as e:
         from jesur.utils.logger import log_debug
         log_debug(f"Unexpected error in permission check for {share_name}: {e}")
@@ -582,7 +618,7 @@ def read_file_content(
     
     buf = BytesIO()
     offset = 0
-    start_time = time.time()
+    start_time = time.monotonic()
     
     try:
         while offset < max_read_bytes:
@@ -590,7 +626,7 @@ def read_file_content(
                 return None
             
             # Check overall timeout
-            elapsed = time.time() - start_time
+            elapsed = time.monotonic() - start_time
             if elapsed > per_file_timeout:
                 verbose_print(f"[*] File read timeout after {elapsed:.1f}s: {file_path}")
                 return None
@@ -685,8 +721,22 @@ def _sanitize_path(file_path: Optional[str]) -> Optional[str]:
         verbose_print(f"[-] Control character detected in path: {file_path!r}")
         return None
 
-    decoded_path = unquote(file_path)
-    normalized_path = decoded_path.replace('\\', '/').strip()
+    # SMB paths are not URLs: decoding every percent escape changes legitimate
+    # remote names such as ``100%20complete.txt``.  Decode only for traversal
+    # validation, then preserve the original path for SMB operations.
+    decoded_path = unquote(file_path).replace('\\', '/').strip()
+    if (
+        any(ord(character) < 32 for character in decoded_path)
+        or decoded_path.startswith('/')
+        or re.match(r'^[A-Za-z]:', decoded_path)
+    ):
+        verbose_print(f"[-] Encoded unsafe path detected: {file_path}")
+        return None
+    decoded_parts = [part for part in decoded_path.split('/') if part not in ('', '.')]
+    if any(part == '..' for part in decoded_parts):
+        verbose_print(f"[-] Path traversal attempt detected: {file_path}")
+        return None
+    normalized_path = file_path.replace('\\', '/').strip()
 
     # Check for absolute paths (should not start with drive letters or root)
     if normalized_path.startswith(('/', '\\')) or re.match(r'^[A-Za-z]:', normalized_path):
@@ -975,7 +1025,7 @@ def scan_share(
     Returns:
         None (modifies local_stats, local_results, local_files in place)
     """
-    if shutdown_flag.is_set():
+    if shutdown_flag.is_set() or worker_should_stop():
         return
 
     if _depth > MAX_DIRECTORY_DEPTH:
@@ -1009,10 +1059,13 @@ def scan_share(
             return
         list_path = '' if not smb_path or smb_path == '/' else smb_path
         files = conn.listPath(share_name, list_path, timeout=TIMEOUT_SETTINGS['dir_list'])
-        
-        for file in files or []:
-            if shutdown_flag.is_set(): break
-            if file.filename in ['.', '..']: continue
+        entries = [entry for entry in (files or []) if entry.filename not in ('.', '..')]
+        nested_directories = [entry for entry in entries if entry.isDirectory]
+        listed_files = [entry for entry in entries if not entry.isDirectory]
+
+        for file in listed_files:
+            if shutdown_flag.is_set() or worker_should_stop():
+                break
             
             # Paths
             if not smb_path or smb_path == '/':
@@ -1021,32 +1074,21 @@ def scan_share(
                 smb_file_path = f"{smb_path}/{file.filename}"
             
             display_file_path = normalize_smb_path(smb_file_path.replace('/', '\\'))
-            filename_lower = file.filename.lower()
             file_extension = os.path.splitext(file.filename)[1].lower()
 
             # Apply filename pattern filter to files only. Directories must remain
             # traversable so matching files below non-matching folders are found.
-            if not file.isDirectory and filters.get('filename_pattern'):
+            if filters.get('filename_pattern'):
                 if not filters['filename_pattern'].search(file.filename):
-                    verbose_print(f"[*] Skipping {file.filename} (pattern mismatch)")
+                    from jesur.utils.logger import log_debug
+                    log_debug(f"Skipping {file.filename} (pattern mismatch)")
                     continue
 
-            if file.isDirectory:
-                scan_share(
-                    conn,
-                    share_name,
-                    smb_file_path,
-                    ip,
-                    local_stats,
-                    local_results,
-                    local_files,
-                    timeout,
-                    _visited_paths,
-                    _depth + 1,
-                )
-                continue
-
             file_size = int(getattr(file, 'file_size', 0) or 0)
+            sensitive_type = _sensitive_type_for_file(
+                file.filename, display_file_path, file_extension
+            )
+            is_sensitive = bool(sensitive_type)
 
             # Apply extension filters (skip directories).
             # Default: all extensions are scanned; use --include-ext / --exclude-ext to narrow.
@@ -1061,33 +1103,14 @@ def scan_share(
                     verbose_print(f"[*] Skipping {file.filename} (excluded extension: .{ext_normalized})")
                     continue
 
-            # Apply size filters
-            if file_size < filters.get('min_size', 0):
+            # Size filters apply to ordinary files. Named credential artifacts
+            # (ntds.dit, NTUSER.DAT, KeePass DBs) are still recorded.
+            if file_size < filters.get('min_size', 0) and not is_sensitive:
                 continue
-            if file_size > filters.get('max_size', DEFAULT_MAX_FILE_SIZE):
+            if file_size > filters.get('max_size', DEFAULT_MAX_FILE_SIZE) and not is_sensitive:
                 verbose_print(f"[*] Skipping {file.filename} (too large: {file_size} bytes)")
                 continue
 
-            # Check Sensitive Filenames/Extensions (before size check for max_read_bytes)
-            # This allows large sensitive files to be detected and downloaded even if content can't be read
-            is_sensitive = False
-            sensitive_type = _match_sensitive_path(display_file_path or '') or _lookup_sensitive_filename(file.filename)
-
-            # Check exact filename match
-            if sensitive_type:
-                is_sensitive = True
-            # Check extension match
-            elif file_extension in SENSITIVE_EXTENSIONS and not _is_known_benign_filename(filename_lower):
-                is_sensitive = True
-                sensitive_type = SENSITIVE_EXTENSIONS[file_extension]
-            # Sensitive keywords in filename (token/delimiter-based; skip binary extensions)
-            else:
-                if file_extension not in BINARY_EXTENSIONS:
-                    hit = _match_sensitive_keyword_filename(filename_lower)
-                    if hit:
-                        is_sensitive = True
-                        sensitive_type = hit
-            
             # Check if content reading should be skipped due to size
             skip_content_read = False
             if file_size > filters.get('max_read_bytes', DEFAULT_MAX_READ_BYTES):
@@ -1164,7 +1187,10 @@ def scan_share(
                         continue
                     # Magic often labels .txt as octet-stream; still scan text-like extensions
                     if 'octet-stream' in ftype.lower():
-                        if file_extension.lower() not in TEXT_EXTENSIONS_FOR_CONTENT_SCAN:
+                        scan_archive = bool(filters.get('scan_archives')) and (
+                            file_extension.lower() in {'.zip', '.tar', '.tgz', '.gz'}
+                        )
+                        if file_extension.lower() not in TEXT_EXTENSIONS_FOR_CONTENT_SCAN and not scan_archive:
                             continue
 
                 matches = check_sensitive_patterns(
@@ -1242,12 +1268,38 @@ def scan_share(
             if sensitive_result is not None:
                 sensitive_result['downloaded_file'] = downloaded
 
+            update_partial_snapshot(
+                stats=local_stats,
+                results=local_results,
+                files=local_files,
+            )
+
+        for directory in nested_directories:
+            if shutdown_flag.is_set() or worker_should_stop():
+                break
+            if not smb_path or smb_path == '/':
+                smb_dir_path = directory.filename
+            else:
+                smb_dir_path = f"{smb_path}/{directory.filename}"
+            scan_share(
+                conn,
+                share_name,
+                smb_dir_path,
+                ip,
+                local_stats,
+                local_results,
+                local_files,
+                timeout,
+                _visited_paths,
+                _depth + 1,
+            )
+
     except (ConnectionError, TimeoutError, OSError) as e:
         from jesur.utils.logger import log_debug
-        log_debug(f"Network error scanning share {share_name}: {_compact_exception_message(e)}")
+        log_debug(f"Network error scanning share {share_name}: {compact_exception_message(e)}")
     except Exception as e:
         from jesur.utils.logger import log_debug, log_error
-        compact_msg = _compact_exception_message(e)
+        compact_msg = compact_exception_message(e)
         transient_scan_errors = {"NotConnectedError", "SMBTimeout"}
         if type(e).__name__ in transient_scan_errors:
             log_debug(f"Transient scan error on share {share_name}: {compact_msg}")
@@ -1284,7 +1336,7 @@ def scan_host(
         nt_hash: NT hash for pass-the-hash authentication (optional)
         
     Returns:
-        Dictionary with 'stats', 'results', and 'files' keys
+        Dictionary with scan data plus a credential-safe authentication status.
     """
     # Thread-local stats to avoid race conditions
     local_stats = {
@@ -1303,6 +1355,8 @@ def scan_host(
     local_results: List[Dict[str, Any]] = []
     local_files: List[Dict[str, Any]] = []
     security_metadata: Dict[str, Any] = {}
+    scan_error: Optional[str] = None
+    auth_failed = False
     
     scan_status.update(ip=ip, action="Scanning ports...")
     
@@ -1340,8 +1394,9 @@ def scan_host(
         if conn:
             try:
                 security_metadata = _connection_security_metadata(conn, ip, available_port)
+                update_partial_snapshot(security=security_metadata, force=True)
                 scan_status.update(action="Listing shares...")
-                if shutdown_flag.is_set():
+                if shutdown_flag.is_set() or worker_should_stop():
                     return {
                         'stats': local_stats,
                         'results': local_results,
@@ -1369,6 +1424,8 @@ def scan_host(
                         s.upper() for s in filters.get('exclude_shares', set())
                     }
                     for share in shares:
+                        if shutdown_flag.is_set() or worker_should_stop():
+                            break
                         share_type = "Disk" if share.type == 0 else "Printer" if share.type == 1 else "IPC"
                         share_upper = share.name.upper()
 
@@ -1393,6 +1450,13 @@ def scan_host(
                             if perms['read'] and not list_shares_only:
                                 scan_status.update(action="Scanning contents...")
                                 scan_share(conn, share.name, "/", ip, local_stats, local_results, local_files)
+                                update_partial_snapshot(
+                                    stats=local_stats,
+                                    results=local_results,
+                                    files=local_files,
+                                    security=security_metadata,
+                                    force=True,
+                                )
                         else:
                             verbose_print(f"{share.name:<20} {share_type:<15} {'-':<8} {'-':<8} {share.comments:<30}", force=True)
                 else:
@@ -1401,23 +1465,36 @@ def scan_host(
                 # Release connection with auth info for proper key matching
                 connection_pool.release_connection(ip, username, domain, password, lm_hash, nt_hash)
         else:
-            verbose_print(f"[-] Failed to connect to {ip} - authentication may have failed")
+            # Propagate authentication rejection to the parent process. Printing
+            # only in this disposable worker made the failure disappear in quiet
+            # mode and caused the parent to count the host as successful.
+            scan_error = f"Failed to authenticate as {username}@{domain}"
+            auth_failed = True
     except (ConnectionError, TimeoutError, OSError) as e:
         from jesur.utils.logger import log_debug
-        log_debug(f"Network error scanning {ip}: {_compact_exception_message(e)}")
+        log_debug(f"Network error scanning {ip}: {compact_exception_message(e)}")
     except Exception as e:
         from jesur.utils.logger import log_debug, log_error
-        compact_msg = _compact_exception_message(e)
+        compact_msg = compact_exception_message(e)
         if type(e).__name__ == "OperationFailure" and "Unable to locate Server Service RPC endpoint" in str(e):
             # Some hosts expose SMB transport but not server service endpoint for share enumeration.
             log_debug(f"Share enumeration endpoint unavailable on {ip}: {compact_msg}")
         else:
             log_error(f"Unexpected error scanning {ip}: {compact_msg}")
     
+    update_partial_snapshot(
+        stats=local_stats,
+        results=local_results,
+        files=local_files,
+        security=security_metadata,
+        force=True,
+    )
     # Return stats, results, and files
     return {
         'stats': local_stats,
         'results': local_results,
         'files': local_files,
         'security': security_metadata,
+        'error': scan_error,
+        'auth_failed': auth_failed,
     }

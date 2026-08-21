@@ -1,5 +1,8 @@
 """Connection-pool resource and credential-isolation tests."""
 
+import hashlib
+import hmac
+
 from jesur.core import connection
 from jesur.core.context import shutdown_flag
 
@@ -45,3 +48,42 @@ def test_connection_key_does_not_expose_password_or_hash_prefixes():
     assert "SuperSecret" not in password_key
     assert "aaaaaaaa" not in hash_key
     assert "bbbbbbbb" not in hash_key
+
+
+def test_hmac_compat_accepts_missing_or_none_digestmod():
+    # Python 3.8+ raises without digestmod; Jesur must keep pysmb usable.
+    digest = hmac.new(b"key", b"message").hexdigest()
+    assert digest == hmac.new(b"key", b"message", digestmod=hashlib.md5).hexdigest()
+    assert hmac.new(b"key", b"message", None).hexdigest() == digest
+
+
+def test_ntlm_v2_password_and_hash_paths_agree():
+    password = "cumakurt"
+    user = "cmk"
+    domain = "WORKGROUP"
+    server_challenge = b"\x11" * 8
+    server_info = b"\x02\x00" + b"\x00" * 10
+    client_challenge = b"\x22" * 8
+
+    from_password = connection._ntlm_v2_challenge_response(
+        connection._nt_hash_from_password(password),
+        user,
+        server_challenge,
+        server_info,
+        domain=domain,
+        client_challenge=client_challenge,
+    )
+    nt_hash = connection._nt_hash_from_password(password)
+    lm_nt = f"{'0' * 32}:{nt_hash.hex()}"
+    parsed = connection._parse_lm_nt_hash_password(lm_nt)
+    assert parsed == nt_hash
+    from_hash = connection._ntlm_v2_challenge_response(
+        parsed,
+        user,
+        server_challenge,
+        server_info,
+        domain=domain,
+        client_challenge=client_challenge,
+    )
+    assert from_password == from_hash
+    assert len(from_password[0]) > 16

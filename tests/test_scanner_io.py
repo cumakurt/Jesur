@@ -169,3 +169,74 @@ def test_smb_security_metadata_flags_legacy_authentication():
     assert metadata["protocol"] == "SMB2+"
     assert metadata["ntlm_version"] == "NTLMv1"
     assert metadata["risk"] == "high"
+
+
+def test_scan_share_processes_files_before_nested_directories():
+    listed_paths = []
+
+    class FakeEntry:
+        def __init__(self, name, is_dir, size=32):
+            self.filename = name
+            self.isDirectory = is_dir
+            self.file_size = size
+            self.create_time = None
+            self.last_write_time = None
+
+    class OrderConnection:
+        def listPath(self, share, path, **kwargs):
+            listed_paths.append(path or "")
+            if path in ("", "/"):
+                return [
+                    FakeEntry(".", True),
+                    FakeEntry("..", True),
+                    FakeEntry("AppData", True),
+                    FakeEntry("NTUSER.DAT", False, 64),
+                ]
+            return [FakeEntry(".", True), FakeEntry("..", True)]
+
+        def retrieveFileFromOffset(self, *args, **kwargs):
+            return 0
+
+    context.shutdown_flag.clear()
+    context.scan_filters = {
+        "download_policy": "none",
+        "max_size": 10 * 1024 * 1024,
+        "max_read_bytes": 1024,
+    }
+    stats = {
+        "files_scanned": 0,
+        "sensitive_files_found": 0,
+        "sensitive_content_found": 0,
+        "bytes_read": 0,
+        "files_downloaded": 0,
+    }
+    results = []
+    files = []
+    scanner.scan_share(OrderConnection(), "Users", "/", "192.0.2.30", stats, results, files)
+
+    assert listed_paths[0] == ""
+    assert files and files[0]["path"] == "NTUSER.DAT"
+    assert any(item.get("file_type") == "Windows Registry Hive" for item in results)
+    assert "AppData" in listed_paths
+    assert listed_paths.index("AppData") > listed_paths.index("")
+
+
+def test_scan_host_propagates_authentication_failure_without_password(monkeypatch):
+    class RejectingPool:
+        def get_connection(self, *args, **kwargs):
+            return None
+
+    monkeypatch.setattr(scanner, "check_port", lambda *args, **kwargs: True)
+    monkeypatch.setattr(scanner, "connection_pool", RejectingPool())
+    context.shutdown_flag.clear()
+
+    result = scanner.scan_host(
+        "192.0.2.40",
+        username="analyst",
+        password="do-not-expose",
+        domain="WORKGROUP",
+    )
+
+    assert result["auth_failed"] is True
+    assert result["error"] == "Failed to authenticate as analyst@WORKGROUP"
+    assert "do-not-expose" not in result["error"]

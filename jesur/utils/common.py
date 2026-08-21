@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 class Colors:
     RED = '\033[91m'
@@ -59,8 +59,17 @@ def print_finding(category: str, value: str, file_path: str = "") -> None:
     }
     color = category_colors.get(category.upper(), Colors.RED)
     
-    # Truncate long values for display
-    display_value = value[:60] + "..." if len(value) > 60 else value
+    # Findings are retained in structured reports, but console output is
+    # routinely captured in CI/terminals.  Avoid leaking the discovered
+    # credential or PII while retaining enough context for triage.
+    if category.upper() != 'SENSITIVE_FILE' and value:
+        if len(value) > 8:
+            display_value = f"{value[:3]}…{value[-3:]}"
+        else:
+            display_value = '…'
+    else:
+        display_value = value
+    display_value = display_value[:60] + "..." if len(display_value) > 60 else display_value
     
     if file_path:
         print(f"  {Colors.DIM}📄{Colors.RESET} {Colors.WHITE}{file_path}{Colors.RESET}")
@@ -105,3 +114,14 @@ def format_duration(seconds: float) -> str:
         hours = seconds / 3600
         return f"{hours:.1f}h"
 
+
+def calculate_duration_seconds(stats: Mapping[str, Any]) -> float:
+    """Return a non-negative scan duration from a statistics mapping."""
+    start = stats.get('start_time')
+    end = stats.get('end_time')
+    if start is None or end is None:
+        return 0.0
+    try:
+        return max(float(end) - float(start), 0.0)
+    except (TypeError, ValueError):
+        return 0.0

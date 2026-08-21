@@ -1,3 +1,4 @@
+import sqlite3
 import stat
 
 import pytest
@@ -38,3 +39,14 @@ def test_checkpoint_rejects_symbolic_link(tmp_path):
 
     with pytest.raises(ValueError, match="symbolic link"):
         CheckpointStore(str(link), "fingerprint", resume=False)
+
+
+def test_invalid_existing_checkpoint_is_not_overwritten(tmp_path):
+    path = tmp_path / "invalid.sqlite3"
+    original = b"not a sqlite database"
+    path.write_bytes(original)
+
+    with pytest.raises(sqlite3.DatabaseError):
+        CheckpointStore(str(path), "fingerprint", resume=False)
+
+    assert path.read_bytes() == original

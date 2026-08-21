@@ -2,6 +2,18 @@
 Standardized error messages for JESUR.
 """
 
+
+def compact_exception_message(exc: BaseException, max_length: int = 200) -> str:
+    """Return a bounded single-line exception description safe for logs."""
+    exc_type = type(exc).__name__
+    raw_message = str(exc).strip()
+    if not raw_message:
+        return exc_type
+    first_line = raw_message.splitlines()[0].strip()
+    if len(first_line) > max_length:
+        first_line = first_line[: max(0, max_length - 3)] + "..."
+    return f"{exc_type}: {first_line}"
+
 class ErrorMessages:
     """Centralized error message constants."""
     

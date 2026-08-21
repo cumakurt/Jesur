@@ -38,6 +38,7 @@ from jesur.utils.common import Colors, print_header, print_section, format_bytes
 from jesur.utils.geo import list_country_codes, get_country_ip_ranges
 from jesur.reporting.generator import save_results
 from jesur.reporting.exporter import export_to_json, export_to_csv, get_export_filenames, export_statistics
+from jesur.utils.files import resolve_path_within
 
 # Global for tracking Ctrl+C press count
 _shutdown_count = 0
@@ -80,7 +81,10 @@ def load_config(config_path: str) -> Dict[str, Any]:
     Returns:
         Dictionary containing configuration values
     """
-    cfg = configparser.ConfigParser()
+    # Credentials and tokens commonly contain '%' (for example URL-encoded
+    # passwords).  BasicInterpolation treats those characters as format
+    # directives and can reject an otherwise valid configuration.
+    cfg = configparser.ConfigParser(interpolation=None)
     if not os.path.exists(config_path):
         return {}
     try:
@@ -1138,11 +1142,23 @@ Examples:
                                 bytes_read=stats.get('bytes_read', 0),
                                 files_downloaded=stats.get('files_downloaded', 0)
                             )
-                        if checkpoint_store is not None:
+                        if scan_result.get('timed_out') or scan_result.get('partial'):
+                            quiet_print(
+                                f"\n{Colors.YELLOW}[!] {ip}: host timeout reached; "
+                                f"preserving {len(scan_result.get('results') or [])} finding(s) "
+                                f"and {len(scan_result.get('files') or [])} file(s). "
+                                f"Increase --host-timeout for a complete scan.{Colors.RESET}"
+                            )
+                            # Treat truncated hosts as incomplete so resume can continue them.
+                            failed_hosts += 1
+                        elif checkpoint_store is not None:
                             checkpoint_store.mark_completed([ip])
                     elif scan_result.get('error'):
                         failed_hosts += 1
-                        verbose_print(f"[-] Error scanning {ip}: {scan_result['error']}")
+                        # Errors remain visible in quiet mode and are retained by
+                        # the optional structured log in the parent process.
+                        from jesur.utils.logger import log_error
+                        log_error(f"{ip}: {scan_result['error']}")
                 finally:
                     with completed_lock:
                         completed_hosts += 1
@@ -1200,11 +1216,11 @@ Examples:
 
             if submitted_hosts == 0 and not shutdown_flag.is_set():
                 if resumed_hosts:
-                    quiet_print(f"{Colors.GREEN}[*] All target hosts were already completed in the checkpoint.{Colors.RESET}")
+                    quiet_print(f"\n{Colors.GREEN}[*] All target hosts were already completed in the checkpoint.{Colors.RESET}")
                 elif skipped_hosts:
-                    quiet_print(f"{Colors.YELLOW}[*] All generated target hosts were excluded.{Colors.RESET}")
+                    quiet_print(f"\n{Colors.YELLOW}[*] All generated target hosts were excluded.{Colors.RESET}")
                 else:
-                    quiet_print(f"{Colors.YELLOW}[*] No target hosts were generated from the requested networks.{Colors.RESET}")
+                    quiet_print(f"\n{Colors.YELLOW}[*] No target hosts were generated from the requested networks.{Colors.RESET}")
             
             if shutdown_flag.is_set():
                 for pending_future in future_to_ip:
@@ -1343,9 +1359,9 @@ Examples:
         relative_download = result.get('downloaded_file')
         if not relative_download:
             continue
-        candidate = os.path.abspath(os.path.join(download_root, str(relative_download)))
+        candidate = resolve_path_within(download_root, str(relative_download))
         if (
-            os.path.commonpath((download_root, candidate)) == download_root
+            candidate is not None
             and os.path.isfile(candidate)
             and not os.path.islink(candidate)
             and candidate not in downloaded_paths
@@ -1375,6 +1391,8 @@ Examples:
             quiet_print(
                 f"{Colors.GREEN}[+] Encrypted output files:{Colors.RESET} {len(encrypted_files)}"
             )
+            for encrypted_path in encrypted_files:
+                quiet_print(f"    {encrypted_path}")
         except (OSError, ValueError) as e:
             from jesur.utils.logger import log_error
             log_error(f"Output encryption failed: {e}", exc_info=True)

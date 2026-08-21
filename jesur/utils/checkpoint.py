@@ -30,32 +30,34 @@ class CheckpointStore:
         os.chmod(self.path, 0o600)
         try:
             self.connection = sqlite3.connect(self.path)
-        except sqlite3.Error:
+            self.connection.execute("PRAGMA temp_store=MEMORY")
+            self.connection.execute(
+                "CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            self.connection.execute(
+                "CREATE TABLE IF NOT EXISTS completed_hosts (ip TEXT PRIMARY KEY)"
+            )
+            stored = self._metadata("fingerprint")
+            if existed and resume:
+                if stored != fingerprint:
+                    raise ValueError("Checkpoint does not match the current scan configuration")
+            else:
+                self.connection.execute("DELETE FROM completed_hosts")
+                self.connection.execute(
+                    "INSERT OR REPLACE INTO metadata(key, value) VALUES('fingerprint', ?)",
+                    (fingerprint,),
+                )
+                self.connection.commit()
+        except (sqlite3.Error, ValueError):
+            connection = getattr(self, "connection", None)
+            if connection is not None:
+                connection.close()
             if not existed:
                 try:
                     os.unlink(self.path)
                 except OSError:
                     pass
             raise
-        self.connection.execute("PRAGMA temp_store=MEMORY")
-        self.connection.execute(
-            "CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-        )
-        self.connection.execute(
-            "CREATE TABLE IF NOT EXISTS completed_hosts (ip TEXT PRIMARY KEY)"
-        )
-        stored = self._metadata("fingerprint")
-        if existed and resume:
-            if stored != fingerprint:
-                self.close()
-                raise ValueError("Checkpoint does not match the current scan configuration")
-        else:
-            self.connection.execute("DELETE FROM completed_hosts")
-            self.connection.execute(
-                "INSERT OR REPLACE INTO metadata(key, value) VALUES('fingerprint', ?)",
-                (fingerprint,),
-            )
-            self.connection.commit()
 
     def _metadata(self, key: str) -> str:
         row = self.connection.execute(

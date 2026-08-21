@@ -37,3 +37,25 @@ def test_manifest_maps_remote_evidence_to_sha256(tmp_path):
         }
     ]
     assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o600
+
+
+def test_manifest_keeps_relative_paths_when_output_root_is_a_symlink(tmp_path):
+    real_output = tmp_path / "real-output"
+    evidence_dir = real_output / "out_download" / "host"
+    evidence_dir.mkdir(parents=True)
+    (evidence_dir / "evidence.bin").write_bytes(b"x")
+    output_link = tmp_path / "output-link"
+    output_link.symlink_to(real_output, target_is_directory=True)
+    reports = real_output / "reports"
+    reports.mkdir()
+    manifest_path = reports / "manifest.json"
+
+    write_evidence_manifest(
+        [{"downloaded_file": "host/evidence.bin"}],
+        str(output_link),
+        str(manifest_path),
+        "scan-symlink",
+    )
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["evidence"][0]["local_path"] == "out_download/host/evidence.bin"

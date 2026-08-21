@@ -7,6 +7,11 @@ from threading import RLock
 from jesur.utils.files import atomic_text_writer
 
 
+@lru_cache(maxsize=100)
+def _compile_pattern(pattern: str):
+    return re.compile(pattern)
+
+
 class CacheManager:
     """Manage compiled-pattern and persistent Geo-IP caches."""
     
@@ -14,10 +19,9 @@ class CacheManager:
         self.lock = RLock()
         self.geo_ip_cache_file = "geo_ip_cache.json"
     
-    @lru_cache(maxsize=100)
     def get_compiled_pattern(self, pattern):
         """Get compiled regex pattern from cache."""
-        return re.compile(pattern)
+        return _compile_pattern(pattern)
     
     def load_geo_ip_cache(self):
         """Load geo IP cache from file."""
@@ -68,7 +72,7 @@ class CacheManager:
     def clear_cache(self):
         """Clear in-memory compiled patterns."""
         with self.lock:
-            self.get_compiled_pattern.cache_clear()
+            _compile_pattern.cache_clear()
 
 # Global instance
 cache_manager = CacheManager()

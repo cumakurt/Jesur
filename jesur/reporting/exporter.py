@@ -2,18 +2,8 @@ import json
 import csv
 from datetime import datetime
 
+from jesur.utils.common import calculate_duration_seconds
 from jesur.utils.files import atomic_text_writer
-
-
-def _duration_seconds(stats):
-    start = stats.get('start_time')
-    end = stats.get('end_time')
-    if start is None or end is None:
-        return 0
-    try:
-        return max(float(end) - float(start), 0)
-    except (TypeError, ValueError):
-        return 0
 
 
 def _safe_csv_value(value):
@@ -31,7 +21,7 @@ def export_to_json(data, stats, output_file):
         export_data = {
             'scan_info': {
                 'timestamp': datetime.now().isoformat(),
-                'duration_seconds': _duration_seconds(stats),
+                'duration_seconds': calculate_duration_seconds(stats),
                 'statistics': stats
             },
             'results': data

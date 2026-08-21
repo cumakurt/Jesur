@@ -3,6 +3,7 @@
 ## [2.1.0]
 
 ### Added
+- Extended sensitive-content discovery with SaaS tokens and checksum-validated financial identifiers.
 - Interactive packaged HTML report template with local filtering, pagination, charts, and evidence links.
 - High-value file discovery for cloud credentials, Windows/Active Directory artifacts, offensive tool output, backup/export archives, package-manager credentials, and deployment secrets.
 - Built-in content signatures for cloud keys, CI/CD tokens, JWTs, basic-auth URLs, database connection strings, and PuTTY/private key material.
@@ -25,13 +26,30 @@
 - Retained stale Geo-IP data as a reliability fallback when a cache refresh fails.
 
 ### Fixed
+- Made Ctrl+C cancellation terminate active host workers promptly instead of waiting for host timeouts.
+- Hardened evidence path confinement across symlinks and Windows drive boundaries.
+- Closed SQLite checkpoint connections on initialization and fingerprint errors.
+- Preserved percent signs in INI credentials by disabling unintended interpolation.
+- Prevented raw sensitive matches from being printed to terminal output.
 - Removed unresolved merge conflict markers from documentation.
 - Prevented duplicate sensitive-file and downloaded-file statistics for the same file.
 - Fixed a cache cleanup self-deadlock risk under memory pressure.
 - Released stale SMB pooled connections when connection health checks fail.
 - Escaped fallback HTML report values and avoided mutating report input data.
 - Hardened CSV exports against spreadsheet formula injection.
-- Made full-size download reservations atomic so rejected evidence cannot consume a partial global budget.
+- Treated SMB `OperationFailure` as a permission denial during share access checks instead of an unexpected error.
+- Propagated authentication failures from isolated workers to the parent so they
+  are counted as failed hosts and remain visible in quiet/structured-log modes.
+- Stopped flooding verbose output with per-file filename-pattern skips.
+- Detected `NTUSER.DAT` and password-dump filenames/content formats that previously produced no findings.
+- Avoided treating SDK/source names such as `credentialprovider.h` as credential files.
+- Recorded oversized named credential artifacts instead of dropping them on `--max-size`.
+- Processed files in the current directory before descending into subfolders so root artifacts are not delayed behind large trees such as AppData.
+- Kept `--scan-archives` active when libmagic labels a ZIP/TAR as octet-stream.
+- Printed host timeout and encrypted output paths instead of leaving those results only in verbose logs.
+- Replaced pysmb NTLMv2 response generation with an HMAC-MD5 implementation that always supplies `digestmod`, fixing `TypeError: Missing required argument 'digestmod'` on Python 3.13.
+- Preserved findings collected before a per-host timeout so HTML/JSON/CSV reports are still written from partial results.
+- Raised the default `--host-timeout` to 900 seconds for large shares.
 
 ### Security
 - Improved SMB download path validation while allowing normal filenames with spaces and punctuation.

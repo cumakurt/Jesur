@@ -27,6 +27,7 @@ JESUR is a comprehensive Python application designed to scan SMB shares across n
 - **Severity Classification** - Marks findings as Critical, High, or Medium in HTML and CSV outputs
 - **Path-Aware Detection** - Recognizes high-value locations such as `.aws/credentials`, `.ssh/id_*`, `.kube/config`, Docker config, Windows registry hives, and `ntds.dit`
 - **Token & Secret Signatures** - Detects AWS, Google, GitHub, GitLab, Slack, JWT, basic-auth URLs, DB connection strings, VPN secrets, and PuTTY/private keys
+- **Extended Secret & PII Signatures** - Detects Stripe, Twilio, SendGrid, Square, Discord, Telegram, npm, Azure SAS credentials plus labeled credit-card numbers, US SSNs, and IBANs
 - **Smart Filtering** - Filter by extension, size, filename patterns
 - **Rate Limiting** - Control scan speed to avoid network overload
 - **IP Exclusion Lists** - Skip specific IPs or networks

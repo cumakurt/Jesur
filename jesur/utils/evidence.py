@@ -6,7 +6,7 @@ import os
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List
 
-from jesur.utils.files import atomic_text_writer
+from jesur.utils.files import atomic_text_writer, resolve_path_within
 
 
 def sha256_file(path: str) -> str:
@@ -26,15 +26,16 @@ def write_evidence_manifest(
     """Record local hashes and original SMB locations for downloaded evidence."""
     entries: List[Dict[str, Any]] = []
     seen = set()
-    download_root = os.path.abspath(os.path.join(output_dir, "out_download"))
+    output_root = os.path.realpath(os.path.abspath(output_dir))
+    download_root = os.path.join(output_root, "out_download")
     for result in results:
         relative_path = result.get("downloaded_file")
-        if not relative_path or relative_path in seen:
+        if not relative_path:
             continue
-        seen.add(relative_path)
-        local_path = os.path.abspath(os.path.join(download_root, str(relative_path)))
-        if os.path.commonpath((download_root, local_path)) != download_root:
+        local_path = resolve_path_within(download_root, str(relative_path))
+        if local_path is None or local_path in seen:
             continue
+        seen.add(local_path)
         if not os.path.isfile(local_path) or os.path.islink(local_path):
             continue
         entries.append(
@@ -42,7 +43,7 @@ def write_evidence_manifest(
                 "ip": result.get("ip", ""),
                 "share": result.get("share", ""),
                 "remote_path": result.get("path", ""),
-                "local_path": os.path.relpath(local_path, output_dir).replace(os.sep, "/"),
+                "local_path": os.path.relpath(local_path, output_root).replace(os.sep, "/"),
                 "size": os.path.getsize(local_path),
                 "sha256": sha256_file(local_path),
             }

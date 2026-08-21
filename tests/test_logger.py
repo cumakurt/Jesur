@@ -1,5 +1,4 @@
 import json
-import logging
 import stat
 
 from jesur.utils.logger import configure_logging

@@ -4,86 +4,140 @@ import ipaddress
 import os
 import socket
 import threading
+import types
 from threading import Lock
 from time import sleep
 from functools import wraps
-from typing import Optional, Callable, Any
+from typing import Optional, Callable, Any, Tuple
 from smb.SMBConnection import SMBConnection
 from jesur.core.context import shutdown_flag
+from jesur.utils.errors import compact_exception_message
+import smb.base
 import smb.ntlm
 
-# Monkey-patch pysmb to support hash authentication
-# pysmb doesn't natively support pass-the-hash, so we patch generateChallengeResponseV2
-# Use closure to safely store original function and avoid recursion
+
+def _hmac_md5(key: bytes, message: bytes) -> bytes:
+    """HMAC-MD5 with an explicit digestmod (required on Python 3.8+)."""
+    return hmac.new(key, message, digestmod=hashlib.md5).digest()
+
+
+def _nt_hash_from_password(password: str) -> bytes:
+    """Return the NTLM NT hash (MD4 of UTF-16LE password)."""
+    md4 = smb.ntlm.MD4()
+    md4.update(password.encode('UTF-16LE'))
+    return md4.digest()
+
+
+def _parse_lm_nt_hash_password(password: str) -> Optional[bytes]:
+    """Return NT hash bytes when password is LMHASH:NTHASH, else None."""
+    if not isinstance(password, str) or ':' not in password:
+        return None
+    parts = password.split(':')
+    if len(parts) != 2 or len(parts[0]) != 32 or len(parts[1]) != 32:
+        return None
+    try:
+        int(parts[0], 16)
+        int(parts[1], 16)
+    except ValueError:
+        return None
+    return bytes.fromhex(parts[1])
+
+
+def _ntlm_v2_challenge_response(
+    nt_hash: bytes,
+    user: str,
+    server_challenge: bytes,
+    server_info: bytes,
+    domain: str = '',
+    client_challenge: Optional[bytes] = None,
+) -> Tuple[bytes, bytes, bytes]:
+    """Build NTLMv2 challenge responses without relying on pysmb's hmac calls."""
+    if not client_challenge:
+        client_challenge = os.urandom(8)
+    if len(client_challenge) != 8:
+        raise ValueError("NTLM client challenge must be exactly 8 bytes")
+
+    client_timestamp = b'\0' * 8
+    response_key = _hmac_md5(nt_hash, (user.upper() + domain).encode('UTF-16LE'))
+    temp = b'\x01\x01' + b'\0' * 6 + client_timestamp + client_challenge + b'\0' * 4 + server_info
+    ntproofstr = _hmac_md5(response_key, server_challenge + temp)
+    nt_challenge_response = ntproofstr + temp
+    lm_challenge_response = _hmac_md5(response_key, server_challenge + client_challenge) + client_challenge
+    session_key = _hmac_md5(response_key, ntproofstr)
+    return nt_challenge_response, lm_challenge_response, session_key
+
+
 def _create_patched_function():
-    """Create patched function with closure to store original safely."""
-    # Store original BEFORE any patching
+    """
+    Replace pysmb NTLMv2 response generation.
+
+    pysmb 1.2.x still has Python-2-era hmac usage that can raise
+    ``TypeError: Missing required argument 'digestmod'`` on modern CPython.
+    We also need pass-the-hash support, which upstream does not provide.
+    """
     current_func = smb.ntlm.generateChallengeResponseV2
     original_func = getattr(current_func, "_jesur_original", current_func)
-    
-    def _is_hash_format(password):
-        """Check if password is in LM:NT hash format (both 32 hex chars)."""
-        if not isinstance(password, str) or ':' not in password:
-            return False, None, None
-        parts = password.split(':')
-        # Must be exactly 2 parts, each exactly 32 hex characters
-        if len(parts) == 2 and len(parts[0]) == 32 and len(parts[1]) == 32:
-            try:
-                # Validate both are valid hex
-                int(parts[0], 16)
-                int(parts[1], 16)
-                return True, bytes.fromhex(parts[0]), bytes.fromhex(parts[1])
-            except ValueError:
-                pass
-        return False, None, None
-    
+
     def patched_function(password, user, server_challenge, server_info, domain='', client_challenge=None):
-        """
-        Patched version that supports hash authentication for NTLMv2.
-        If password is in format "LMHASH:NTHASH" (both 32 hex chars), use NT hash directly.
-        Otherwise, use original function for normal password authentication.
-        """
-        # Check if this is a hash format password
-        is_hash, _lm_hash_bytes, nt_hash_bytes = _is_hash_format(password)
-        
-        if is_hash and nt_hash_bytes:
-            # This is a hash format - use NT hash directly
-            try:
-                client_timestamp = b'\0' * 8
-                if not client_challenge:
-                    client_challenge = os.urandom(8)
-                
-                if len(client_challenge) != 8:
-                    raise ValueError("NTLM client challenge must be exactly 8 bytes")
-                
-                # Calculate response key using NT hash directly (not MD4 of password)
-                # For NTLMv2: response_key = HMAC_MD5(nt_hash, (user.upper() + domain).encode('UTF-16LE'))
-                response_key = hmac.new(nt_hash_bytes, (user.upper() + domain).encode('UTF-16LE'), hashlib.md5).digest()
-                temp = b'\x01\x01' + b'\0'*6 + client_timestamp + client_challenge + b'\0'*4 + server_info
-                ntproofstr = hmac.new(response_key, server_challenge + temp, hashlib.md5).digest()
-                
-                nt_challenge_response = ntproofstr + temp
-                lm_challenge_response = hmac.new(response_key, server_challenge + client_challenge, hashlib.md5).digest() + client_challenge
-                session_key = hmac.new(response_key, ntproofstr, hashlib.md5).digest()
-                
-                return nt_challenge_response, lm_challenge_response, session_key
-            except Exception as e:
-                # If hash processing fails, fall through to original (shouldn't happen)
-                from jesur.utils.logger import log_debug
-                log_debug(f"Hash processing failed, using original function: {e}")
-                pass
-        
-        # Not a hash format - use original function for normal password authentication
-        # Use closure variable to avoid recursion
-        return original_func(password, user, server_challenge, server_info, domain, client_challenge)
+        nt_hash = _parse_lm_nt_hash_password(password)
+        if nt_hash is None:
+            nt_hash = _nt_hash_from_password(password or '')
+        return _ntlm_v2_challenge_response(
+            nt_hash,
+            user,
+            server_challenge,
+            server_info,
+            domain=domain,
+            client_challenge=client_challenge,
+        )
 
     setattr(patched_function, "_jesur_patched", True)
     setattr(patched_function, "_jesur_original", original_func)
     return patched_function
 
-# Apply monkey-patch once, preserving the original function across reloads.
-if not getattr(smb.ntlm.generateChallengeResponseV2, "_jesur_patched", False):
-    smb.ntlm.generateChallengeResponseV2 = _create_patched_function()
+
+def _ensure_smb_hmac_digestmod() -> None:
+    """
+    Harden pysmb modules that call hmac.new without a usable digestmod.
+
+    On Python 3.8+, ``hmac.new(key, msg)`` and ``hmac.new(key, msg, None)`` both
+    raise TypeError. SMB2 signing must keep SHA-256; NTLM falls back to MD5.
+    """
+    if getattr(hmac, "_jesur_digestmod_patched", False):
+        return
+
+    original_hmac_new = hmac.new
+
+    def compatible_hmac_new(key, msg=None, digestmod=None):
+        if digestmod is None:
+            digestmod = hashlib.md5
+        elif isinstance(digestmod, types.ModuleType):
+            # pysmb fallback can bind the sha256 *module* instead of the constructor.
+            digestmod = getattr(digestmod, "sha256", None) or getattr(digestmod, "new", None) or hashlib.sha256
+        return original_hmac_new(key, msg, digestmod)
+
+    compatible_hmac_new._jesur_original = original_hmac_new  # type: ignore[attr-defined]
+    hmac.new = compatible_hmac_new  # type: ignore[assignment]
+    hmac._jesur_digestmod_patched = True  # type: ignore[attr-defined]
+
+    # Prefer the stdlib constructor for SMB2 message signing.
+    if not callable(getattr(smb.base, "sha256", None)) or isinstance(smb.base.sha256, types.ModuleType):
+        smb.base.sha256 = hashlib.sha256
+
+
+_ensure_smb_hmac_digestmod()
+
+# Always install the current NTLMv2 implementation. Older process-local patches
+# from previous Jesur versions must be replaced so password auth does not keep
+# calling a digestmod-incompatible pysmb helper.
+_PREVIOUS_NTLM_PATCH = smb.ntlm.generateChallengeResponseV2
+smb.ntlm.generateChallengeResponseV2 = _create_patched_function()
+if not getattr(_PREVIOUS_NTLM_PATCH, "_jesur_patched", False):
+    smb.ntlm.generateChallengeResponseV2._jesur_original = _PREVIOUS_NTLM_PATCH  # type: ignore[attr-defined]
+else:
+    smb.ntlm.generateChallengeResponseV2._jesur_original = getattr(  # type: ignore[attr-defined]
+        _PREVIOUS_NTLM_PATCH, "_jesur_original", _PREVIOUS_NTLM_PATCH
+    )
 
 # Retry configuration
 from jesur.core.constants import (
@@ -96,21 +150,6 @@ RETRY_CONFIG = {
     'max_delay': RETRY_MAX_DELAY,
     'exponential_base': RETRY_EXPONENTIAL_BASE
 }
-
-
-def _compact_exception_message(exc: Exception) -> str:
-    """
-    Build a short, single-line exception message.
-    Prevent multiline dumps/tracebacks in runtime logs.
-    """
-    exc_type = type(exc).__name__
-    raw_msg = str(exc).strip()
-    if not raw_msg:
-        return exc_type
-    first_line = raw_msg.splitlines()[0].strip()
-    if len(first_line) > 200:
-        first_line = first_line[:197] + "..."
-    return f"{exc_type}: {first_line}"
 
 
 def retry_on_failure(
@@ -362,11 +401,11 @@ class SMBConnectionPool:
             transient_connection_errors = {"NotConnectedError", "SMBTimeout"}
             if type(e).__name__ in transient_connection_errors:
                 # Common transient states in pysmb; keep them out of error stream.
-                log_debug(f"Connection not ready for {ip}: {_compact_exception_message(e)}")
+                log_debug(f"Connection not ready for {ip}: {compact_exception_message(e)}")
             elif hasattr(context, 'verbose_mode') and context.verbose_mode:
-                log_debug(f"Unexpected connection error for {ip}: {_compact_exception_message(e)}")
+                log_debug(f"Unexpected connection error for {ip}: {compact_exception_message(e)}")
             else:
-                log_error(f"Unexpected connection error for {ip}: {_compact_exception_message(e)}")
+                log_error(f"Unexpected connection error for {ip}: {compact_exception_message(e)}")
         finally:
             if not pooled:
                 if conn is not None:
@@ -376,7 +415,7 @@ class SMBConnectionPool:
                         from jesur.utils.logger import log_debug
                         log_debug(
                             f"Failed to close unsuccessful connection to {ip}: "
-                            f"{_compact_exception_message(close_error)}"
+                            f"{compact_exception_message(close_error)}"
                         )
                 self.connection_semaphore.release()
         

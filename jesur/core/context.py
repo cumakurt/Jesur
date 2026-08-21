@@ -3,7 +3,7 @@ import threading
 import time
 from queue import Empty, Queue
 from threading import Lock
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 class ScanStatus:
     """Tracks scanning progress and status."""
@@ -142,11 +142,77 @@ scan_budget: Any = None
 pattern_file: Any = None
 scan_id = "unassigned"
 log_json = False
+# Soft deadline (monotonic seconds) for isolated host workers.
+worker_deadline: Any = None
+# JSON snapshot path used to recover findings if a worker is hard-killed.
+partial_results_path: Any = None
+_partial_snapshot: Dict[str, Any] = {}
+_partial_last_flush = 0.0
+
+
+def worker_should_stop() -> bool:
+    """True when Ctrl+C or the host soft-deadline asks the worker to finish."""
+    if shutdown_flag.is_set():
+        return True
+    deadline = worker_deadline
+    return deadline is not None and time.monotonic() >= float(deadline)
+
+
+def update_partial_snapshot(
+    *,
+    stats: Optional[Dict[str, Any]] = None,
+    results: Optional[List[Dict[str, Any]]] = None,
+    files: Optional[List[Dict[str, Any]]] = None,
+    security: Optional[Dict[str, Any]] = None,
+    force: bool = False,
+) -> None:
+    """Refresh and periodically persist the in-worker findings snapshot."""
+    global _partial_last_flush
+    if stats is not None:
+        _partial_snapshot["stats"] = stats
+    if results is not None:
+        _partial_snapshot["results"] = results
+    if files is not None:
+        _partial_snapshot["files"] = files
+    if security is not None:
+        _partial_snapshot["security"] = security
+    path = partial_results_path
+    if not path:
+        return
+    now = time.monotonic()
+    if not force and (now - _partial_last_flush) < 2.0:
+        return
+    try:
+        import json
+        import tempfile
+
+        payload = {
+            "stats": _partial_snapshot.get("stats") or {},
+            "results": list(_partial_snapshot.get("results") or []),
+            "files": list(_partial_snapshot.get("files") or []),
+            "security": _partial_snapshot.get("security") or {},
+            "partial": True,
+        }
+        directory = os.path.dirname(path) or "."
+        fd, temp_path = tempfile.mkstemp(prefix=".jesur-partial-", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, default=str)
+            os.replace(temp_path, path)
+            _partial_last_flush = now
+        finally:
+            try:
+                os.unlink(temp_path)
+            except FileNotFoundError:
+                pass
+    except OSError:
+        pass
 
 
 def reset_runtime_state() -> None:
     """Clear per-run global state before starting a new scan."""
     global scan_budget, pattern_file, scan_id, log_json
+    global worker_deadline, partial_results_path, _partial_snapshot, _partial_last_flush
     shutdown_flag.clear()
     scan_status.reset()
     scan_stats.reset()
@@ -154,6 +220,10 @@ def reset_runtime_state() -> None:
     pattern_file = None
     scan_id = "unassigned"
     log_json = False
+    worker_deadline = None
+    partial_results_path = None
+    _partial_snapshot = {}
+    _partial_last_flush = 0.0
     with results_lock:
         results.clear()
     with all_files_lock:

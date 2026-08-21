@@ -143,7 +143,7 @@ TEXT_EXTENSIONS_FOR_CONTENT_SCAN = frozenset({
 # Built-in regex categories (merged with patterns.json; JSON keys override same name)
 # Tuned to avoid minified JS (password:!0), Hunspell .dic (substring psk), Ruby Password::
 # Separators: = : - – (not only =) for Notepad-style notes.
-_PASSWORD_KEYWORDS = r'password|passwd|pwd'
+_PASSWORD_KEYWORDS = r'password|passwd|pwd|parola|sifre|\u015fifre'
 
 DEFAULT_SENSITIVE_PATTERNS = {
     'password_assignment': (
@@ -152,6 +152,18 @@ DEFAULT_SENSITIVE_PATTERNS = {
     # Tab or multiple spaces between keyword and value (common in .txt / paste dumps)
     'password_spaced_value': (
         r'(?i)(?:' + _PASSWORD_KEYWORDS + r')(?:\t+|[\t ]{2,})(?!true\b|false\b|!0\b|!1\b)(\S{2,})'
+    ),
+    # Single-space notepad lines: "password test" / "parola 1234"
+    'password_labeled_line': (
+        r'(?im)^(?:' + _PASSWORD_KEYWORDS + r')\s+(?!true\b|false\b|reset\b|policy\b|strength\b)(\S{3,})'
+    ),
+    # Dump format: secret then (DOMAIN\account)
+    'domain_account_password_dump': (
+        r'(?m)^\S{3,64}\s{2,}\([A-Za-z0-9._-]+\\[A-Za-z0-9._-]+\)\s*$'
+    ),
+    # Device notes: "root : secret" / "tech-support : secret"
+    'labeled_account_password': (
+        r'(?im)^(?:\d+\s+)?(?:root|admin|administrator|sa|user|username|tech-support|tech)\s*:\s*(?!true\b|false\b)(\S{6,})'
     ),
     'secret_assignment': (
         r'(?i)\bsecret\b\s*[:=]\s*(?!true\b|false\b|!0\b|!1\b)([^\s;]{3,})'
@@ -177,6 +189,21 @@ DEFAULT_SENSITIVE_PATTERNS = {
         r'(?i)(\bpsk\b|pre-shared|shared secret|auth-user-pass|remote\s+[\d.]+|tunnel\s+password)'
     ),
     'pem_private_block': r'-----BEGIN (RSA |OPENSSH |EC |DSA |ED25519 |)?PRIVATE KEY-----',
+    # Common third-party service credentials (prefixes are intentionally strict).
+    'stripe_secret_key': r'\bsk_(?:live|test)_[0-9A-Za-z]{16,}\b',
+    'twilio_api_key': r'\bSK[0-9a-fA-F]{32}\b',
+    'sendgrid_api_key': r'\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b',
+    'square_access_token': r'\bsq0atp-[A-Za-z0-9_-]{20,}\b',
+    'discord_bot_token': r'\b(?:Bot\s+)?[MN][A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{20,}\b',
+    'telegram_bot_token': r'\b\d{8,10}:[A-Za-z0-9_-]{35}\b',
+    'azure_sas_token': r'(?i)\?(?=[^\s#]*\bsig=[^&\s]{20,})(?:[^\s#]+)',
+    'npm_token': r'\bnpm_[A-Za-z0-9]{30,}\b',
+    # PII/financial records. These are emitted as findings only when a
+    # recognizable label is nearby, avoiding bare-number noise in documents.
+    'credit_card_number': r'(?i)\b(?:card|cc|credit[ _-]*card|pan)[ _-]*(?:number|no|#)?\s*[:=\-]?\s*((?:\d[ -]?){13,19})\b',
+    'us_ssn': r'(?i)\b(?:ssn|social\s*security)\s*(?:number|no|#)?\s*[:=\-]?\s*(\d{3}-\d{2}-\d{4})\b',
+    'iban': r'\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]){11,30}\b',
+    'email_address': r'(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b',
 }
 
 CRITICAL_PATTERN_CATEGORIES = frozenset({
@@ -187,6 +214,11 @@ CRITICAL_PATTERN_CATEGORIES = frozenset({
     'putty_private_key',
     'pem_private_block',
     'database_connection_string',
+    'stripe_secret_key',
+    'square_access_token',
+    'discord_bot_token',
+    'telegram_bot_token',
+    'npm_token',
 })
 
 HIGH_PATTERN_CATEGORIES = frozenset({
@@ -196,9 +228,18 @@ HIGH_PATTERN_CATEGORIES = frozenset({
     'basic_auth_url',
     'password_assignment',
     'password_spaced_value',
+    'password_labeled_line',
+    'domain_account_password_dump',
+    'labeled_account_password',
     'secret_assignment',
     'api_key_assignment',
     'vpn_or_tunnel',
+    'twilio_api_key',
+    'sendgrid_api_key',
+    'azure_sas_token',
+    'credit_card_number',
+    'us_ssn',
+    'iban',
 })
 
 
@@ -217,7 +258,8 @@ def _defaults_for_filename(filename: str) -> dict:
     out = dict(DEFAULT_SENSITIVE_PATTERNS)
     if fn.endswith(('.min.js', '.min.css', '.bundle.js')):
         for k in (
-            'password_assignment', 'password_spaced_value',
+            'password_assignment', 'password_spaced_value', 'password_labeled_line',
+            'domain_account_password_dump', 'labeled_account_password',
             'secret_assignment', 'api_key_assignment', 'vpn_or_tunnel',
             'jwt_token', 'basic_auth_url',
         ):
@@ -225,6 +267,38 @@ def _defaults_for_filename(filename: str) -> dict:
     elif fn.endswith(('.dic', '.aff')):
         out.pop('vpn_or_tunnel', None)
     return out
+
+
+def _passes_checksum_validation(category: str, match_text: str) -> bool:
+    """Validate structured financial identifiers after their regex matches."""
+    if category == 'credit_card_number':
+        digits = ''.join(character for character in match_text if character.isdigit())
+        if not 13 <= len(digits) <= 19:
+            return False
+        total = 0
+        parity = len(digits) % 2
+        for index, character in enumerate(digits):
+            value = int(character)
+            if index % 2 == parity:
+                value *= 2
+                if value > 9:
+                    value -= 9
+            total += value
+        return total % 10 == 0
+
+    if category == 'iban':
+        compact = ''.join(match_text.split()).upper()
+        if not 15 <= len(compact) <= 34 or not compact[:2].isalpha():
+            return False
+        rearranged = compact[4:] + compact[:4]
+        remainder = 0
+        for character in rearranged:
+            encoded = str(ord(character) - 55) if character.isalpha() else character
+            for digit in encoded:
+                remainder = (remainder * 10 + int(digit)) % 97
+        return remainder == 1
+
+    return True
 
 
 def _looks_like_text_bytes(data: bytes) -> bool:
@@ -492,7 +566,10 @@ def _match_sensitive_text(content: str, filename: str) -> list[dict]:
                 if category_counts[category] >= MAX_MATCHES_PER_CATEGORY:
                     break
                 match_str = match.group(0)
-                if not any(fp.search(match_str) for fp in compiled_fps):
+                if (
+                    _passes_checksum_validation(category, match_str)
+                    and not any(fp.search(match_str) for fp in compiled_fps)
+                ):
                     results_list.append({
                         'category': category,
                         'match': match_str,

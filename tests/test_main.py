@@ -97,6 +97,12 @@ def test_load_config_allows_missing_optional_sections(tmp_path: Path):
     assert loaded["threads"] is None
 
 
+def test_load_config_preserves_percent_in_credentials(tmp_path: Path):
+    cfg = tmp_path / "jesur.conf"
+    cfg.write_text("[auth]\npassword=pass%word\n", encoding="utf-8")
+    assert load_config(str(cfg))["password"] == "pass%word"
+
+
 def test_load_config_supports_safety_and_continuity_options(tmp_path: Path):
     pattern_file = tmp_path / "patterns.json"
     pattern_file.write_text('{"schema_version": 1}', encoding="utf-8")

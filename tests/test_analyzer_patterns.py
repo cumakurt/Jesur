@@ -112,6 +112,37 @@ def test_basic_auth_url_and_jwt_detected():
     assert 'jwt_token' in cats
 
 
+def test_modern_service_tokens_and_labeled_pii_detected():
+    raw = (
+        b"stripe=sk_live_1234567890abcdefghijkl\n"
+        b"sendgrid=SG.abcdefghijklmnop.QRSTuvwxyz0123456789\n"
+        b"sas=https://storage.example/?sv=2023-01-01&sig=abcdefghijklmnopqrstuvwx\n"
+        b"card_number: 4111 1111 1111 1111\n"
+        b"SSN: 123-45-6789\n"
+    )
+    matches = analyzer.check_sensitive_patterns(
+        raw, 'text/plain', '10.0.0.1', filename='export.txt'
+    )
+    categories = {item['category'] for item in matches}
+    assert {'stripe_secret_key', 'sendgrid_api_key', 'azure_sas_token',
+            'credit_card_number', 'us_ssn'} <= categories
+
+
+def test_financial_identifiers_require_valid_checksums():
+    raw = (
+        b"card: 4111 1111 1111 1112\n"
+        b"invalid_iban = TR330006100519786457841327\n"
+        b"valid_iban = TR330006100519786457841326\n"
+    )
+    matches = analyzer.check_sensitive_patterns(
+        raw, 'text/plain', '10.0.0.1', filename='records.txt'
+    )
+
+    assert not any(item['category'] == 'credit_card_number' for item in matches)
+    ibans = [item['match'] for item in matches if item['category'] == 'iban']
+    assert ibans == ['TR330006100519786457841326']
+
+
 def test_extract_text_uses_filename_for_unknown_mime():
     raw = b"password: x\n"
     text = analyzer._extract_text_for_pattern_scan(
@@ -178,6 +209,23 @@ def test_ruby_module_password_not_matched():
         raw, 'text/x-ruby', '10.0.0.1', filename='tasks.rb'
     )
     assert not any(m['category'] == 'password_assignment' for m in matches)
+
+
+def test_password_dump_and_device_note_formats():
+    raw = (
+        b"ExamplePass       (corp.example.com\\jdoe)\n"
+        b"root : SuperSecret99\n"
+        b"tech-support : AnotherSecret1\n"
+        b"password testvalue\n"
+        b"parola 1234abcd\n"
+    )
+    matches = analyzer.check_sensitive_patterns(
+        raw, 'text/plain', '10.0.0.1', filename='notes.txt'
+    )
+    cats = {m['category'] for m in matches}
+    assert 'domain_account_password_dump' in cats
+    assert 'labeled_account_password' in cats
+    assert 'password_labeled_line' in cats
 
 
 def test_xlsx_extraction_streams_and_closes_workbook(monkeypatch):

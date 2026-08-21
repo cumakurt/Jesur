@@ -8,6 +8,7 @@ from jesur.core.scanner import (
     _match_sensitive_path,
     _match_sensitive_keyword_filename,
     _sanitize_path,
+    _sensitive_type_for_file,
     _severity_for_sensitive_file,
 )
 
@@ -32,6 +33,10 @@ from jesur.core.scanner import (
         ("password_reset.tsx", None),
         ("password.txt", "Password File"),
         ("company_credentials.csv", "Credential File"),
+        ("credentialprovider.h", None),
+        ("acik_parolalar", "Password File"),
+        ("wsa_sifreler.txt", "Password File"),
+        ("wsa_\u015fifreler.txt", "Password File"),
         ("sacred.txt", None),
         ("id_rsa", "Key File"),
         ("nessus_report.xml", "Nessus Scan File"),
@@ -60,6 +65,19 @@ def test_path_aware_sensitive_matching():
     assert _match_sensitive_path(r"Users\bob\.aws\credentials") == "AWS CLI Credentials"
     assert _match_sensitive_path(r"Users\bob\.ssh\id_ed25519") == "SSH Credential Artifact"
     assert _match_sensitive_path(r"Windows\System32\config\SAM") == "Windows Registry Hive"
+    assert _match_sensitive_path(r"cmk\NTUSER.DAT") == "Windows Registry Hive"
+
+
+def test_sensitive_type_skips_sdk_sources_and_detects_registry_hives():
+    assert _sensitive_type_for_file("credentialprovider.h", r"include\credentialprovider.h", ".h") is None
+    assert _sensitive_type_for_file(
+        "api-ms-win-security-credentials-l1-1-0.def",
+        r"mingw\api-ms-win-security-credentials-l1-1-0.def",
+        ".def",
+    ) is None
+    assert _sensitive_type_for_file("acik_parolalar", "acik_parolalar", "") == "Password File"
+    assert _sensitive_type_for_file("NTUSER.DAT", r"Users\cmk\NTUSER.DAT", ".dat") == "Windows Registry Hive"
+    assert _lookup_sensitive_filename("ntuser.dat") == "Windows Registry Hive"
 
 
 def test_sensitive_file_severity_mapping():
@@ -70,8 +88,10 @@ def test_sensitive_file_severity_mapping():
 
 def test_sanitize_path_allows_normal_smb_names_and_blocks_traversal():
     assert _sanitize_path(r"Team Share\My File (Final).txt") == "Team Share/My File (Final).txt"
+    assert _sanitize_path("reports/100%20complete.txt") == "reports/100%20complete.txt"
     assert _sanitize_path("../secret.txt") is None
     assert _sanitize_path("safe/%2e%2e/secret.txt") is None
+    assert _sanitize_path("%2fetc/passwd") is None
     assert _sanitize_path("C:/Users/user/secret.txt") is None
 
 

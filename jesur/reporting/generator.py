@@ -7,7 +7,7 @@ from collections import Counter, defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 from jesur import __version__
-from jesur.utils.common import normalize_smb_path
+from jesur.utils.common import calculate_duration_seconds, normalize_smb_path
 from jesur.utils.files import atomic_text_writer
 
 DEVELOPER_INFO = {
@@ -45,17 +45,6 @@ def _human_bytes(n: Any) -> str:
             return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
         n /= 1024.0
     return f"{n:.1f} PB"
-
-
-def _duration_seconds(stats: Dict[str, Any]) -> float:
-    start = stats.get("start_time")
-    end = stats.get("end_time")
-    if start is None or end is None:
-        return 0.0
-    try:
-        return max(float(end) - float(start), 0.0)
-    except (TypeError, ValueError):
-        return 0.0
 
 
 def _copy_with_normalized_path(entry: Dict[str, Any]) -> Dict[str, Any]:
@@ -235,7 +224,7 @@ def save_results(
         },
     }
 
-    duration_s = _duration_seconds(stats)
+    duration_s = calculate_duration_seconds(stats)
 
     stats_display = {
         "bytes_read_human": _human_bytes(stats.get("bytes_read", 0)),
