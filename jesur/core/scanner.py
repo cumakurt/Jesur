@@ -1,24 +1,22 @@
 import os
-import threading
 import tempfile
 import re
 import hashlib
+import secrets
 from datetime import datetime
-from time import sleep
 import time
 from io import BytesIO
-from typing import Optional, Dict, List, Any, Tuple
+from typing import Optional, Dict, List, Any, Set, Tuple
 
 from jesur.core import context
-from jesur.core.context import scan_status, scan_stats, shutdown_flag, results, all_files
+from jesur.core.context import scan_status, shutdown_flag
 from jesur.core.connection import connection_pool, retry_on_failure, check_port
 from jesur.core.analyzer import (
     get_file_type,
     check_sensitive_patterns,
     TEXT_EXTENSIONS_FOR_CONTENT_SCAN,
 )
-from jesur.utils.cache import cache_manager
-from jesur.utils.common import Colors, colored_print, print_section, print_finding, normalize_smb_path, verbose_print, quiet_print
+from jesur.utils.common import Colors, print_section, print_finding, normalize_smb_path, verbose_print, quiet_print
 
 # Import constants
 from jesur.core.constants import (
@@ -27,8 +25,8 @@ from jesur.core.constants import (
     TIMEOUT_AUTH, TIMEOUT_OPERATION, TIMEOUT_FILE_MINIMUM,
     TIMEOUT_LARGE_FILE, TIMEOUT_CHUNK_MAX,
     MAX_FILE_SIZE_DEFAULT, MAX_READ_BYTES_DEFAULT,
-    CHUNK_SIZE_DEFAULT, MAX_CACHE_FILE_SIZE,
-    LARGE_FILE_THRESHOLD
+    CHUNK_SIZE_DEFAULT,
+    LARGE_FILE_THRESHOLD, MAX_DIRECTORY_DEPTH
 )
 
 # Timeout configuration constants (for backward compatibility)
@@ -79,7 +77,6 @@ SENSITIVE_EXTENSIONS = {
     # VPN and Remote Access
     '.ovpn': 'OpenVPN Configuration File',
     '.vnc': 'VNC Configuration File',
-    '.rdp': 'Remote Desktop Protocol File',
     
     # Cloud Credentials
     '.tfstate': 'Terraform State File',
@@ -133,7 +130,6 @@ SENSITIVE_FILENAMES = {
     'id_ed25519': 'SSH ED25519 Private Key',
     'known_hosts': 'SSH Known Hosts File',
     'authorized_keys': 'SSH Authorized Keys File',
-    'config': 'SSH Configuration File',
     
     # Remote Connection Managers
     'confCons.xml': 'mRemoteNG Connection Configuration',
@@ -168,7 +164,6 @@ SENSITIVE_FILENAMES = {
     
     # Cloud Credentials
     'credentials': 'AWS Credentials File',
-    'config': 'AWS Config File',
     'azureProfile.json': 'Azure Profile',
     'azureCredentials.json': 'Azure Credentials',
     'service-account.json': 'GCP Service Account',
@@ -186,7 +181,6 @@ SENSITIVE_FILENAMES = {
     'GITHUB_TOKEN': 'GitHub Token File',
     
     # Docker and Container Configs
-    'config.json': 'Docker Configuration',
     'docker-compose.yml': 'Docker Compose Configuration',
     'kubeconfig': 'Kubernetes Configuration',
     
@@ -516,7 +510,9 @@ def check_share_permissions(
         if permissions['read']:
             try:
                 verbose_print(f"\t\t[*] Checking write permission for {share_name}...")
-                test_filename = '__jesur_test.tmp'
+                # A fixed filename could overwrite and then delete a legitimate
+                # remote file. Use an unpredictable, per-check name instead.
+                test_filename = f'__jesur_write_test_{secrets.token_hex(12)}.tmp'
                 test_data = b'test'
                 with tempfile.NamedTemporaryFile() as temp_file:
                     temp_file.write(test_data)
@@ -587,7 +583,6 @@ def read_file_content(
     buf = BytesIO()
     offset = 0
     start_time = time.time()
-    last_chunk_time = start_time
     
     try:
         while offset < max_read_bytes:
@@ -605,27 +600,36 @@ def read_file_content(
             
             remaining = max_read_bytes - offset
             read_len = min(chunk_size, remaining)
+            budget = getattr(context, 'scan_budget', None)
+            reserved_read = read_len
+            if budget is not None:
+                reserved_read = budget.reserve_up_to('bytes_read', read_len)
+                if reserved_read <= 0:
+                    verbose_print("[*] Global read budget exhausted")
+                    break
+                read_len = reserved_read
             
             try:
                 # retrieveFileFromOffset writes into file-like object starting at given offset length
                 temp_chunk = BytesIO()
-                chunk_start_time = time.time()
                 conn.retrieveFileFromOffset(share, normalized_path, temp_chunk, offset, read_len, timeout=chunk_timeout)
                 temp_chunk.seek(0)
                 chunk = temp_chunk.read()
+                if budget is not None and len(chunk) < reserved_read:
+                    budget.release('bytes_read', reserved_read - len(chunk))
                 
                 if not chunk:
                     break
                 
                 buf.write(chunk)
                 offset += len(chunk)
-                last_chunk_time = time.time()
-                
                 # If chunk is smaller than requested, we've reached EOF
                 if len(chunk) < read_len:
                     break
                     
             except (ConnectionError, TimeoutError, OSError) as e:
+                if budget is not None:
+                    budget.release('bytes_read', reserved_read)
                 # Network errors - check if we got any data
                 if offset > 0:
                     from jesur.utils.logger import log_debug
@@ -633,6 +637,8 @@ def read_file_content(
                     return buf.getvalue()
                 return None
             except Exception as e:
+                if budget is not None:
+                    budget.release('bytes_read', reserved_read)
                 from jesur.utils.logger import log_debug
                 log_debug(f"Unexpected error reading file chunk: {e}")
                 if offset > 0:
@@ -727,6 +733,30 @@ def _get_safe_output_path(normalized_path: str, share: str, ip: str) -> Tuple[st
     
     return out_path, relative_path
 
+
+def _existing_download_is_complete(out_path: str, expected_size: Optional[int]) -> bool:
+    """Return True only for a regular, non-symlink file of the expected size."""
+    try:
+        if os.path.islink(out_path) or not os.path.isfile(out_path):
+            return False
+        return expected_size is None or os.path.getsize(out_path) == expected_size
+    except OSError:
+        return False
+
+
+def _atomic_write_bytes(out_path: str, content: bytes) -> None:
+    """Write sensitive evidence atomically with owner-only permissions."""
+    fd, temp_path = tempfile.mkstemp(prefix='.jesur-', dir=os.path.dirname(out_path))
+    try:
+        with os.fdopen(fd, 'wb') as out_file:
+            out_file.write(content)
+        os.replace(temp_path, out_path)
+    finally:
+        try:
+            os.unlink(temp_path)
+        except FileNotFoundError:
+            pass
+
 def download_file_with_fallback(
     conn: Any,
     share: str,
@@ -760,21 +790,40 @@ def download_file_with_fallback(
     # Strategy 2: Get output path
     out_path, relative_path = _get_safe_output_path(normalized_path, share, ip)
     
-    # Strategy 3: Check if file already exists
-    if os.path.exists(out_path):
+    # Strategy 3: Reuse only a complete regular file. Older interrupted runs
+    # may have left a partial target behind.
+    if _existing_download_is_complete(out_path, file_size):
         return relative_path
     
     if shutdown_flag.is_set():
         return None
+
+    from jesur.core import context
+    budget = getattr(context, 'scan_budget', None)
+    reserved_download = 0
+    if budget is not None and budget.remaining('bytes_downloaded') is not None:
+        if file_size is None:
+            verbose_print(f"[*] Skipping download with unknown size under a global budget: {file_path}")
+            return None
+        if not budget.reserve_exact('bytes_downloaded', file_size):
+            verbose_print(f"[*] Global download budget cannot fit {file_path} ({file_size} bytes)")
+            return None
+        reserved_download = file_size
+
+    def commit_download() -> str:
+        nonlocal reserved_download
+        reserved_download = 0
+        return relative_path
     
-    # Strategy 4: Use provided content if available
-    if content:
+    # Strategy 4: Use provided content only when metadata proves it is complete.
+    # read_file_content may intentionally return partial bytes after a transport
+    # failure, and those bytes must never be presented as a complete download.
+    if content is not None and file_size is not None and len(content) == file_size:
         try:
-            with open(out_path, 'wb') as out_file:
-                out_file.write(content)
+            _atomic_write_bytes(out_path, content)
             verbose_print(f"[+] Saved file from content: {out_path}")
-            return relative_path
-        except (PermissionError, IOError) as e:
+            return commit_download()
+        except OSError as e:
             verbose_print(f"[-] File system error saving content: {type(e).__name__}")
         except Exception as e:
             verbose_print(f"[-] Unexpected error saving content: {type(e).__name__}: {str(e)}")
@@ -791,17 +840,35 @@ def download_file_with_fallback(
         from jesur.core.constants import RETRY_MAX_ATTEMPTS, RETRY_BASE_DELAY
         @retry_on_failure(max_attempts=RETRY_MAX_ATTEMPTS, base_delay=RETRY_BASE_DELAY)
         def _download_with_timeout():
-            with open(out_path, 'wb') as out_file:
-                conn.retrieveFile(share, normalized_path, out_file, timeout=download_timeout)
-            return relative_path
+            fd, temp_path = tempfile.mkstemp(prefix='.jesur-', dir=os.path.dirname(out_path))
+            try:
+                with os.fdopen(fd, 'wb') as out_file:
+                    result = conn.retrieveFile(
+                        share, normalized_path, out_file, timeout=download_timeout
+                    )
+                actual_size = os.path.getsize(temp_path)
+                if isinstance(result, tuple) and len(result) >= 2 and result[1] != actual_size:
+                    raise OSError(
+                        f"SMB download byte count mismatch: wrote {actual_size}, reported {result[1]}"
+                    )
+                if file_size is not None and actual_size != file_size:
+                    raise OSError(
+                        f"Incomplete SMB download: expected {file_size} bytes, got {actual_size}"
+                    )
+                os.replace(temp_path, out_path)
+                return relative_path
+            finally:
+                try:
+                    os.unlink(temp_path)
+                except FileNotFoundError:
+                    pass
         
-        return _download_with_timeout()
+        downloaded_path = _download_with_timeout()
+        if downloaded_path:
+            return commit_download()
     except (ConnectionError, TimeoutError, OSError) as e:
         from jesur.utils.logger import log_debug
         log_debug(f"Network error downloading file {file_path}: {e}")
-    except (PermissionError, IOError) as e:
-        from jesur.utils.logger import log_debug
-        log_debug(f"File system error downloading {file_path}: {e}")
     except Exception as e:
         from jesur.utils.logger import log_error
         log_error(f"Unexpected error downloading file {file_path}: {e}", exc_info=True)
@@ -809,15 +876,20 @@ def download_file_with_fallback(
     # Strategy 6: Try reading content and saving
     try:
         file_content = read_file_content(conn, share, file_path)
-        if file_content:
-            with open(out_path, 'wb') as out_file:
-                out_file.write(file_content)
+        if (
+            file_content is not None
+            and file_size is not None
+            and len(file_content) == file_size
+        ):
+            _atomic_write_bytes(out_path, file_content)
             verbose_print(f"[+] Saved file after re-read: {out_path}")
-            return relative_path
+            return commit_download()
     except Exception as e:
         from jesur.utils.logger import log_debug
         log_debug(f"Error reading/saving file {file_path}: {e}")
     
+    if reserved_download and budget is not None:
+        budget.release('bytes_downloaded', reserved_download)
     return None
 
 def download_sensitive_file(
@@ -844,6 +916,37 @@ def download_sensitive_file(
     """
     return download_file_with_fallback(conn, share, file_path, ip, file_size=file_size, timeout=timeout)
 
+
+def _connection_security_metadata(conn: Any, ip: str, port: int) -> Dict[str, Any]:
+    """Capture security properties exposed by pysmb after negotiation."""
+    using_smb2 = bool(getattr(conn, 'isUsingSMB2', False))
+    security_mode = int(getattr(conn, 'security_mode', 0) or 0)
+    signing_enabled_mask = 0x01 if using_smb2 else 0x04
+    signing_required_mask = 0x02 if using_smb2 else 0x08
+    signing_required = bool(security_mode & signing_required_mask)
+    signing_active = bool(getattr(conn, 'is_signing_active', False))
+    signing_supported = (
+        bool(security_mode & signing_enabled_mask) or signing_required or signing_active
+    )
+    ntlm_v2 = bool(getattr(conn, 'use_ntlm_v2', False))
+    return {
+        'ip': ip,
+        'port': port,
+        'transport': 'direct_tcp' if port == 445 else 'netbios',
+        'protocol': 'SMB2+' if using_smb2 else 'SMB1',
+        'signing_supported': signing_supported,
+        'signing_required': signing_required,
+        'signing_active': signing_active,
+        # pysmb does not expose the negotiated SMB 3 encryption capability.
+        'encryption': 'unknown',
+        'ntlm_version': 'NTLMv2' if ntlm_v2 else 'NTLMv1',
+        'risk': (
+            'high' if not using_smb2 or not ntlm_v2 else
+            'medium' if not signing_required else
+            'informational'
+        ),
+    }
+
 def scan_share(
     conn: Any,
     share_name: str,
@@ -852,7 +955,9 @@ def scan_share(
     local_stats: Dict[str, int],
     local_results: List[Dict[str, Any]],
     local_files: List[Dict[str, Any]],
-    timeout: int = TIMEOUT_SETTINGS['operation']
+    timeout: int = TIMEOUT_SETTINGS['operation'],
+    _visited_paths: Optional[Set[str]] = None,
+    _depth: int = 0,
 ) -> None:
     """
     Recursively scan SMB share for files and sensitive content.
@@ -870,7 +975,24 @@ def scan_share(
     Returns:
         None (modifies local_stats, local_results, local_files in place)
     """
-    if shutdown_flag.is_set(): return
+    if shutdown_flag.is_set():
+        return
+
+    if _depth > MAX_DIRECTORY_DEPTH:
+        verbose_print(
+            f"[*] Skipping directory tree deeper than {MAX_DIRECTORY_DEPTH}: {path}"
+        )
+        return
+
+    if _visited_paths is None:
+        _visited_paths = set()
+    # Preserve case for Samba shares configured as case-sensitive. Exact path
+    # repeats are still rejected, and the depth limit bounds alias cycles.
+    path_key = (normalize_smb_path(path) or '').strip('\\')
+    if path_key in _visited_paths:
+        verbose_print(f"[*] Skipping repeated directory path: {path}")
+        return
+    _visited_paths.add(path_key)
 
     # Get filters from context
     from jesur.core import context
@@ -880,20 +1002,15 @@ def scan_share(
     if smb_path.startswith('/'): smb_path = smb_path.lstrip('/')
     
     display_path = normalize_smb_path(path) if path != '/' else ''
-    scan_status.update(share=share_name, action=f"Listing directory", path=display_path if display_path else 'root')
+    scan_status.update(share=share_name, action="Listing directory", path=display_path if display_path else 'root')
     
     try:
-        cache_key = f"{ip}:{share_name}:{smb_path}"
-        files = cache_manager.get_cached_share(ip, cache_key)
+        if shutdown_flag.is_set():
+            return
+        list_path = '' if not smb_path or smb_path == '/' else smb_path
+        files = conn.listPath(share_name, list_path, timeout=TIMEOUT_SETTINGS['dir_list'])
         
-        if not files:
-            if shutdown_flag.is_set(): return
-            list_path = '' if not smb_path or smb_path == '/' else smb_path
-            files = conn.listPath(share_name, list_path, timeout=TIMEOUT_SETTINGS['dir_list'])
-            if files:
-                cache_manager.cache_share(ip, cache_key, files)
-        
-        for file in files:
+        for file in files or []:
             if shutdown_flag.is_set(): break
             if file.filename in ['.', '..']: continue
             
@@ -915,7 +1032,18 @@ def scan_share(
                     continue
 
             if file.isDirectory:
-                scan_share(conn, share_name, smb_file_path, ip, local_stats, local_results, local_files, timeout)
+                scan_share(
+                    conn,
+                    share_name,
+                    smb_file_path,
+                    ip,
+                    local_stats,
+                    local_results,
+                    local_files,
+                    timeout,
+                    _visited_paths,
+                    _depth + 1,
+                )
                 continue
 
             file_size = int(getattr(file, 'file_size', 0) or 0)
@@ -943,7 +1071,7 @@ def scan_share(
             # Check Sensitive Filenames/Extensions (before size check for max_read_bytes)
             # This allows large sensitive files to be detected and downloaded even if content can't be read
             is_sensitive = False
-            sensitive_type = _match_sensitive_path(display_file_path) or _lookup_sensitive_filename(file.filename)
+            sensitive_type = _match_sensitive_path(display_file_path or '') or _lookup_sensitive_filename(file.filename)
 
             # Check exact filename match
             if sensitive_type:
@@ -982,24 +1110,22 @@ def scan_share(
             downloaded = None
             download_counted = False
             sensitive_file_recorded = False
+            sensitive_result = None
+            download_policy = filters.get('download_policy', 'findings')
 
             if is_sensitive:
                 # sensitive_type already determined above
                 if not sensitive_type:
                     sensitive_type = 'Sensitive File'
                 severity = _severity_for_sensitive_file(sensitive_type)
-                downloaded = download_file_with_fallback(conn, share_name, smb_file_path, ip, file_size=file_size)
 
                 local_stats['sensitive_files_found'] += 1
-                if downloaded:
-                    local_stats['files_downloaded'] += 1
-                    download_counted = True
 
                 match_text = f'Found {sensitive_type}'
                 if skip_content_read:
                     match_text += ' (content not analyzed: size exceeds max_read_bytes)'
 
-                local_results.append({
+                sensitive_result = {
                     'category': 'sensitive_file',
                     'match': match_text,
                     'ip': ip,
@@ -1009,7 +1135,8 @@ def scan_share(
                     'severity': severity,
                     'show_full_path': False,
                     'downloaded_file': downloaded
-                })
+                }
+                local_results.append(sensitive_result)
                 file_info['file_type'] = sensitive_type
                 file_info['severity'] = severity
                 sensitive_file_recorded = True
@@ -1022,14 +1149,10 @@ def scan_share(
             # Read file content if not skipped
             content = None
             if not skip_content_read:
-                cache_key = f"{ip}:{share_name}:{display_file_path}"
-                content = cache_manager.get_cached_file(cache_key, file_size, getattr(file, 'last_write_time', None))
-                if not content:
-                    scan_status.update(share=share_name, action="Reading file", path=display_file_path)
-                    content = read_file_content(conn, share_name, smb_file_path)
-                    if content:
-                        cache_manager.cache_file(cache_key, file_size, getattr(file, 'last_write_time', None), content)
-                        local_stats['bytes_read'] += len(content)
+                scan_status.update(share=share_name, action="Reading file", path=display_file_path)
+                content = read_file_content(conn, share_name, smb_file_path)
+                if content:
+                    local_stats['bytes_read'] += len(content)
 
             # Process content if available
             if content:
@@ -1044,20 +1167,26 @@ def scan_share(
                         if file_extension.lower() not in TEXT_EXTENSIONS_FOR_CONTENT_SCAN:
                             continue
 
-                matches = check_sensitive_patterns(content, ftype, ip, filename=file.filename)
+                matches = check_sensitive_patterns(
+                    content,
+                    ftype,
+                    ip,
+                    filename=file.filename,
+                    archive_limits=filters,
+                )
                 if matches:
                     full_path = f"\\\\{ip}\\{share_name}\\{display_file_path}"
-                    print_section(f"Sensitive Content Detected")
+                    print_section("Sensitive Content Detected")
                     quiet_print(f"  {Colors.CYAN}📍 File:{Colors.RESET} {Colors.WHITE}{Colors.BOLD}{full_path}{Colors.RESET}")
                     quiet_print(f"  {Colors.CYAN}📋 Type:{Colors.RESET} {Colors.WHITE}{ftype}{Colors.RESET}")
 
                     # Download file once for all matches (avoid multiple downloads of same file)
-                    if downloaded is None:
+                    if downloaded is None and download_policy != 'none':
                         downloaded = download_file_with_fallback(conn, share_name, smb_file_path, ip, file_size=file_size, content=content)
                     if downloaded and not download_counted:
                         local_stats['files_downloaded'] += 1
                         download_counted = True
-                    elif not downloaded:
+                    elif download_policy != 'none' and not downloaded:
                         verbose_print(f"[!] WARNING: Could not download file {smb_file_path} - Open File button will not appear")
 
                     local_stats['sensitive_content_found'] += len(matches)
@@ -1079,6 +1208,39 @@ def scan_share(
                         })
                         local_results.append(match)
                     quiet_print("")
+
+            # Download a filename-sensitive file even when its content has no
+            # regex matches. Deferring this until after content analysis lets
+            # small files reuse the already-read complete bytes and avoids a
+            # second SMB transfer.
+            if is_sensitive and downloaded is None and download_policy != 'none':
+                downloaded = download_file_with_fallback(
+                    conn,
+                    share_name,
+                    smb_file_path,
+                    ip,
+                    file_size=file_size,
+                    content=content,
+                )
+                if downloaded and not download_counted:
+                    local_stats['files_downloaded'] += 1
+                    download_counted = True
+
+            if download_policy == 'all' and downloaded is None:
+                downloaded = download_file_with_fallback(
+                    conn,
+                    share_name,
+                    smb_file_path,
+                    ip,
+                    file_size=file_size,
+                    content=content,
+                )
+                if downloaded and not download_counted:
+                    local_stats['files_downloaded'] += 1
+                    download_counted = True
+
+            if sensitive_result is not None:
+                sensitive_result['downloaded_file'] = downloaded
 
     except (ConnectionError, TimeoutError, OSError) as e:
         from jesur.utils.logger import log_debug
@@ -1138,8 +1300,9 @@ def scan_host(
     }
     
     # Thread-local results and files lists
-    local_results = []
-    local_files = []
+    local_results: List[Dict[str, Any]] = []
+    local_files: List[Dict[str, Any]] = []
+    security_metadata: Dict[str, Any] = {}
     
     scan_status.update(ip=ip, action="Scanning ports...")
     
@@ -1155,7 +1318,8 @@ def scan_host(
         return {
             'stats': local_stats,
             'results': [],
-            'files': []
+            'files': [],
+            'security': security_metadata,
         }
 
     scan_status.update(action="Authenticating...")
@@ -1175,18 +1339,17 @@ def scan_host(
         
         if conn:
             try:
+                security_metadata = _connection_security_metadata(conn, ip, available_port)
                 scan_status.update(action="Listing shares...")
                 if shutdown_flag.is_set():
                     return {
                         'stats': local_stats,
                         'results': local_results,
-                        'files': local_files
+                        'files': local_files,
+                        'security': security_metadata,
                     }
                 
-                shares = cache_manager.get_cached_share(ip, "shares")
-                if not shares:
-                    shares = conn.listShares(timeout=TIMEOUT_SETTINGS['share_list'])
-                    cache_manager.cache_share(ip, "shares", shares)
+                shares = conn.listShares(timeout=TIMEOUT_SETTINGS['share_list'])
                 local_stats['hosts_with_smb'] = 1
                 
                 if shares:
@@ -1202,6 +1365,9 @@ def scan_host(
                     from jesur.core import context
                     filters = getattr(context, 'scan_filters', {})
                     
+                    excluded_shares_upper = {
+                        s.upper() for s in filters.get('exclude_shares', set())
+                    }
                     for share in shares:
                         share_type = "Disk" if share.type == 0 else "Printer" if share.type == 1 else "IPC"
                         share_upper = share.name.upper()
@@ -1212,7 +1378,6 @@ def scan_host(
                             continue
                         
                         # Check if share should be excluded (Case-Insensitive)
-                        excluded_shares_upper = {s.upper() for s in filters.get('exclude_shares', set())}
                         if share_upper in excluded_shares_upper:
                             verbose_print(f"[*] Skipping excluded share: {share.name}")
                             continue
@@ -1253,5 +1418,6 @@ def scan_host(
     return {
         'stats': local_stats,
         'results': local_results,
-        'files': local_files
+        'files': local_files,
+        'security': security_metadata,
     }

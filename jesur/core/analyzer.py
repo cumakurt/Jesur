@@ -1,33 +1,132 @@
 import os
 import json
-import re
 import magic
 import io
-import docx
+import re
+import tarfile
+import zipfile
 from threading import Lock
-from typing import Optional
-# import pdfplumber # Imported on demand to optional dependencies don't crash everything if missing
-import openpyxl
+from typing import Any, Dict, Optional
 from jesur.utils.cache import cache_manager
+from jesur.utils.logger import log_error, log_warning
 
-# Load patterns from JSON
-PATTERNS_FILE = os.path.join(os.path.dirname(__file__), '..', 'data', 'patterns.json')
-PATTERNS = {}
-try:
-    with open(PATTERNS_FILE, 'r') as f:
-        PATTERNS = json.load(f)
-except FileNotFoundError:
-    from jesur.utils.logger import log_warning
-    log_warning(f"Patterns file not found: {PATTERNS_FILE}")
-    PATTERNS = {"patterns": {}, "false_positives": [], "security_keywords": ""}
-except json.JSONDecodeError as e:
-    from jesur.utils.logger import log_error
-    log_error(f"Invalid JSON in patterns file: {e}")
-    PATTERNS = {"patterns": {}, "false_positives": [], "security_keywords": ""}
-except Exception as e:
-    from jesur.utils.logger import log_error
-    log_error(f"Could not load patterns.json: {e}", exc_info=True)
-    PATTERNS = {"patterns": {}, "false_positives": [], "security_keywords": ""}
+EMPTY_PATTERN_CONFIG: Dict[str, Any] = {
+    "schema_version": 1,
+    "patterns": {},
+    "false_positives": [],
+    "security_keywords": "",
+}
+PATTERNS_FILE = os.path.normpath(
+    os.path.join(os.path.dirname(__file__), '..', 'data', 'patterns.json')
+)
+
+
+def _normalize_pattern_config(raw: Any, *, strict: bool = False) -> Dict[str, Any]:
+    """Normalize pattern data, optionally rejecting every invalid entry."""
+    if not isinstance(raw, dict):
+        raise ValueError("patterns.json must contain a JSON object")
+    schema_version = raw.get("schema_version", 1)
+    if type(schema_version) is not int or schema_version != 1:
+        raise ValueError(f"Unsupported patterns schema_version: {schema_version}")
+
+    unknown_fields = sorted(
+        set(raw) - {"schema_version", "patterns", "false_positives", "security_keywords"}
+    )
+    if strict and unknown_fields:
+        raise ValueError(f"Unknown pattern configuration fields: {', '.join(unknown_fields)}")
+
+    normalized: Dict[str, Any] = {
+        "schema_version": 1,
+        "patterns": {},
+        "false_positives": [],
+        "security_keywords": "",
+    }
+    validation_errors = []
+    custom_patterns = raw.get("patterns", {})
+    if not isinstance(custom_patterns, dict):
+        raise ValueError("patterns must be a JSON object")
+    for category, pattern in custom_patterns.items():
+        if not isinstance(category, str) or not isinstance(pattern, str):
+            message = "Custom pattern names and expressions must be strings"
+            validation_errors.append(message)
+            if not strict:
+                log_warning(f"Ignoring invalid custom pattern entry: {message}")
+            continue
+        try:
+            re.compile(pattern)
+        except re.error as e:
+            message = f"Invalid custom pattern {category!r}: {e}"
+            validation_errors.append(message)
+            if not strict:
+                log_warning(f"Ignoring {message.lower()}")
+            continue
+        normalized["patterns"][category] = pattern
+
+    false_positives = raw.get("false_positives", [])
+    if not isinstance(false_positives, list):
+        raise ValueError("false_positives must be a JSON array")
+    for pattern in false_positives:
+        if not isinstance(pattern, str):
+            message = "False-positive expressions must be strings"
+            validation_errors.append(message)
+            if not strict:
+                log_warning(f"Ignoring invalid false-positive entry: {message}")
+            continue
+        try:
+            re.compile(pattern)
+        except re.error as e:
+            message = f"Invalid false-positive pattern: {e}"
+            validation_errors.append(message)
+            if not strict:
+                log_warning(f"Ignoring {message.lower()}")
+            continue
+        normalized["false_positives"].append(pattern)
+
+    security_keywords = raw.get("security_keywords", "")
+    if not isinstance(security_keywords, str):
+        raise ValueError("security_keywords must be a string")
+    if security_keywords:
+        try:
+            re.compile(security_keywords)
+        except re.error as e:
+            message = f"Invalid security_keywords pattern: {e}"
+            validation_errors.append(message)
+            if not strict:
+                log_warning(f"Ignoring {message.lower()}")
+        else:
+            normalized["security_keywords"] = security_keywords
+    if strict and validation_errors:
+        raise ValueError("; ".join(validation_errors))
+    return normalized
+
+
+def read_pattern_config(path: str) -> Dict[str, Any]:
+    """Read and validate a pattern file, raising a clear error on failure."""
+    with open(path, 'r', encoding='utf-8') as pattern_file:
+        return _normalize_pattern_config(json.load(pattern_file), strict=True)
+
+
+def _load_pattern_config(path: str = PATTERNS_FILE) -> Dict[str, Any]:
+    try:
+        return read_pattern_config(path)
+    except FileNotFoundError:
+        log_warning(f"Patterns file not found: {path}")
+    except (json.JSONDecodeError, UnicodeError, ValueError) as e:
+        log_error(f"Invalid patterns file: {e}")
+    except OSError as e:
+        log_error(f"Could not read patterns.json: {e}")
+    return dict(EMPTY_PATTERN_CONFIG)
+
+
+PATTERNS = _load_pattern_config()
+
+
+def configure_pattern_file(path: str) -> Dict[str, Any]:
+    """Activate a validated custom pattern file for the current process."""
+    global PATTERNS
+    PATTERNS = read_pattern_config(path)
+    cache_manager.clear_cache()
+    return PATTERNS
 
 # Extensions: treat as text for decoding when magic returns octet-stream or unknown.
 # .txt is always a first-class target (credentials, vpn.txt, notes); keep it in this set.
@@ -267,7 +366,7 @@ def get_file_type(file_content: bytes) -> str:
         log_debug(f"File type detection failed: {e}")
         return "unknown"
 
-def extract_pdf_content(file_content: bytes) -> str:
+def extract_pdf_content(file_content: bytes) -> Optional[str]:
     """
     Extract text content from PDF file.
     
@@ -279,12 +378,8 @@ def extract_pdf_content(file_content: bytes) -> str:
     """
     try:
         import pdfplumber
-        with io.BytesIO(file_content) as pdf_file:
-            with pdfplumber.open(pdf_file) as pdf:
-                text = ""
-                for page in pdf.pages:
-                    text += page.extract_text() or ""
-        return text
+        with io.BytesIO(file_content) as pdf_file, pdfplumber.open(pdf_file) as pdf:
+            return "\n".join(page.extract_text() or "" for page in pdf.pages)
     except ImportError:
         from jesur.utils.logger import log_debug
         log_debug("pdfplumber not available, PDF extraction skipped")
@@ -298,7 +393,7 @@ def extract_pdf_content(file_content: bytes) -> str:
         log_debug(f"PDF extraction failed: {e}")
         return None
 
-def extract_docx_content(file_content: bytes) -> str:
+def extract_docx_content(file_content: bytes) -> Optional[str]:
     """
     Extract text content from DOCX file.
     
@@ -309,8 +404,14 @@ def extract_docx_content(file_content: bytes) -> str:
         Extracted text content or None if extraction fails
     """
     try:
+        import docx
+
         doc = docx.Document(io.BytesIO(file_content))
-        return " ".join([paragraph.text for paragraph in doc.paragraphs])
+        return " ".join(paragraph.text for paragraph in doc.paragraphs)
+    except ImportError:
+        from jesur.utils.logger import log_debug
+        log_debug("python-docx not available, DOCX extraction skipped")
+        return None
     except (IOError, OSError) as e:
         from jesur.utils.logger import log_debug
         log_debug(f"DOCX extraction IO error: {e}")
@@ -320,7 +421,7 @@ def extract_docx_content(file_content: bytes) -> str:
         log_debug(f"DOCX extraction failed: {e}")
         return None
 
-def extract_xlsx_content(file_content: bytes) -> str:
+def extract_xlsx_content(file_content: bytes) -> Optional[str]:
     """
     Extract text content from XLSX file.
     
@@ -330,14 +431,25 @@ def extract_xlsx_content(file_content: bytes) -> str:
     Returns:
         Extracted text content or None if extraction fails
     """
+    wb = None
     try:
-        wb = openpyxl.load_workbook(io.BytesIO(file_content), data_only=True)
-        text = []
+        import openpyxl
+
+        # read_only streams worksheet rows instead of materializing the entire
+        # workbook, which matters for compressed XLSX files near the scan limit.
+        wb = openpyxl.load_workbook(
+            io.BytesIO(file_content), data_only=True, read_only=True
+        )
+        text: list[str] = []
         for sheet in wb.sheetnames:
             ws = wb[sheet]
             for row in ws.iter_rows():
                 text.extend(str(cell.value) for cell in row if cell.value is not None)
         return " ".join(text)
+    except ImportError:
+        from jesur.utils.logger import log_debug
+        log_debug("openpyxl not available, XLSX extraction skipped")
+        return None
     except (IOError, OSError) as e:
         from jesur.utils.logger import log_debug
         log_debug(f"XLSX extraction IO error: {e}")
@@ -346,25 +458,12 @@ def extract_xlsx_content(file_content: bytes) -> str:
         from jesur.utils.logger import log_debug
         log_debug(f"XLSX extraction failed: {e}")
         return None
+    finally:
+        if wb is not None:
+            wb.close()
 
-def check_sensitive_patterns(
-    file_content: bytes, file_type: str, ip: str, filename: str = ''
-) -> list:
-    """
-    Check file content for sensitive patterns (defaults + patterns.json).
-
-    JSON overrides categories with the same key name. When patterns.json was
-    empty, no content matches were found; defaults fix common cases (password=,
-    VPN secrets, PEM blocks) and text extraction for .txt even if magic says
-    application/octet-stream.
-    """
-    results_list = []
-    content = _extract_text_for_pattern_scan(file_content, file_type, filename)
-
-    if not content:
-        return results_list
-
-    # Check security keywords (optional regex in JSON)
+def _match_sensitive_text(content: str, filename: str) -> list[dict]:
+    results_list: list[dict] = []
     sec_keywords = PATTERNS.get('security_keywords', '')
     if sec_keywords:
         security_pattern = cache_manager.get_compiled_pattern(sec_keywords)
@@ -382,20 +481,16 @@ def check_sensitive_patterns(
 
     from jesur.core.constants import MAX_MATCHES_PER_CATEGORY
     category_counts = {}
-
     lines = content.split('\n')
     for category, pattern in sensitive_patterns.items():
         compiled_pattern = cache_manager.get_compiled_pattern(pattern)
         category_counts[category] = 0
-
         for line in lines:
             if category_counts[category] >= MAX_MATCHES_PER_CATEGORY:
                 break
-
             for match in compiled_pattern.finditer(line):
                 if category_counts[category] >= MAX_MATCHES_PER_CATEGORY:
                     break
-
                 match_str = match.group(0)
                 if not any(fp.search(match_str) for fp in compiled_fps):
                     results_list.append({
@@ -404,5 +499,120 @@ def check_sensitive_patterns(
                         'severity': _severity_for_category(category),
                     })
                     category_counts[category] += 1
+    return results_list
 
+
+def _safe_archive_member_name(name: str) -> bool:
+    normalized = name.replace('\\', '/').strip()
+    parts = [part for part in normalized.split('/') if part not in ('', '.')]
+    return bool(parts) and not normalized.startswith('/') and '..' not in parts and '\x00' not in name
+
+
+def _scan_archive(
+    file_content: bytes,
+    filename: str,
+    ip: str,
+    limits: Dict[str, Any],
+    depth: int,
+) -> list[dict]:
+    """Inspect ZIP/TAR members in memory under strict anti-bomb limits."""
+    max_depth = int(limits.get('archive_max_depth', 1))
+    if depth >= max_depth:
+        return []
+    max_members = int(limits.get('archive_max_members', 100))
+    max_total = int(limits.get('archive_max_total_bytes', 20 * 1024 * 1024))
+    max_member = int(limits.get('archive_max_member_bytes', 2 * 1024 * 1024))
+    max_ratio = float(limits.get('archive_max_ratio', 100.0))
+    total_read = 0
+    findings: list[dict] = []
+    lower_name = filename.lower()
+
+    def analyze_member(member_name: str, data: bytes) -> None:
+        member_type = get_file_type(data)
+        nested = check_sensitive_patterns(
+            data,
+            member_type,
+            ip,
+            filename=member_name,
+            archive_limits=limits,
+            _archive_depth=depth + 1,
+        )
+        for finding in nested:
+            inner = finding.get('archive_member')
+            finding['archive_member'] = (
+                f"{member_name}!{inner}" if inner else member_name
+            )
+            findings.append(finding)
+
+    try:
+        if lower_name.endswith('.zip') or zipfile.is_zipfile(io.BytesIO(file_content)):
+            with zipfile.ZipFile(io.BytesIO(file_content)) as zip_archive:
+                for index, zip_member in enumerate(zip_archive.infolist()):
+                    if index >= max_members or total_read >= max_total:
+                        break
+                    if zip_member.is_dir() or zip_member.flag_bits & 0x1:
+                        continue
+                    if not _safe_archive_member_name(zip_member.filename):
+                        continue
+                    if zip_member.file_size > max_member or zip_member.file_size > max_total - total_read:
+                        continue
+                    if zip_member.file_size / max(1, zip_member.compress_size) > max_ratio:
+                        continue
+                    with zip_archive.open(zip_member, 'r') as zip_source:
+                        data = zip_source.read(zip_member.file_size + 1)
+                    if len(data) != zip_member.file_size:
+                        continue
+                    total_read += len(data)
+                    analyze_member(zip_member.filename, data)
+        elif lower_name.endswith(('.tar', '.tar.gz', '.tgz')):
+            with tarfile.open(fileobj=io.BytesIO(file_content), mode='r:*') as tar_archive:
+                for index, tar_member in enumerate(tar_archive):
+                    if index >= max_members or total_read >= max_total:
+                        break
+                    if not tar_member.isfile() or not _safe_archive_member_name(tar_member.name):
+                        continue
+                    if tar_member.size > max_member or tar_member.size > max_total - total_read:
+                        # Advancing past an oversized compressed TAR member can
+                        # itself require expanding the entire payload.
+                        break
+                    tar_source = tar_archive.extractfile(tar_member)
+                    if tar_source is None:
+                        continue
+                    with tar_source:
+                        data = tar_source.read(tar_member.size + 1)
+                    if len(data) != tar_member.size:
+                        continue
+                    total_read += len(data)
+                    analyze_member(tar_member.name, data)
+    except (OSError, tarfile.TarError, zipfile.BadZipFile, RuntimeError, ValueError) as e:
+        from jesur.utils.logger import log_debug
+        log_debug(f"Archive analysis skipped for {filename}: {e}")
+    return findings
+
+
+def check_sensitive_patterns(
+    file_content: bytes,
+    file_type: str,
+    ip: str,
+    filename: str = '',
+    *,
+    archive_limits: Optional[Dict[str, Any]] = None,
+    _archive_depth: int = 0,
+) -> list:
+    """
+    Check file content for sensitive patterns (defaults + patterns.json).
+
+    JSON overrides categories with the same key name. When patterns.json was
+    empty, no content matches were found; defaults fix common cases (password=,
+    VPN secrets, PEM blocks) and text extraction for .txt even if magic says
+    application/octet-stream.
+    """
+    results_list: list[dict] = []
+    content = _extract_text_for_pattern_scan(file_content, file_type, filename)
+    if content:
+        results_list.extend(_match_sensitive_text(content, filename))
+    if archive_limits and archive_limits.get('scan_archives'):
+        results_list.extend(
+            _scan_archive(file_content, filename, ip, archive_limits, _archive_depth)
+        )
     return results_list

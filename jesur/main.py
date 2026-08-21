@@ -10,14 +10,21 @@ Version: 2.1.0
 import sys
 import os
 import argparse
+import hashlib
 import signal
+import sqlite3
 import time
 import ipaddress
+import json
 import traceback
 import re
 import logging
 import configparser
-from typing import Any, Dict, Optional, Set, Union
+import getpass
+import math
+import multiprocessing
+import uuid
+from typing import Any, Dict, Iterable, List, Optional, Set, Union
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 # Suppress pysmb debug messages
@@ -36,10 +43,18 @@ from jesur.reporting.exporter import export_to_json, export_to_csv, get_export_f
 _shutdown_count = 0
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, 'jesur.conf')
+DEFAULT_ADMIN_SHARES = frozenset({'IPC$', 'ADMIN$', 'C$', 'D$', 'E$'})
 
 
 def str_to_bool(val):
-    return str(val).lower() in ['1', 'true', 'yes', 'y', 'on']
+    if isinstance(val, bool):
+        return val
+    normalized = str(val).strip().lower()
+    if normalized in {'1', 'true', 'yes', 'y', 'on'}:
+        return True
+    if normalized in {'0', 'false', 'no', 'n', 'off', ''}:
+        return False
+    raise ValueError(f"Invalid boolean value: {val}")
 
 
 def safe_output_name(name: str) -> str:
@@ -68,7 +83,11 @@ def load_config(config_path: str) -> Dict[str, Any]:
     cfg = configparser.ConfigParser()
     if not os.path.exists(config_path):
         return {}
-    cfg.read(config_path)
+    try:
+        with open(config_path, 'r', encoding='utf-8') as config_file:
+            cfg.read_file(config_file)
+    except UnicodeError as e:
+        raise ValueError(f"Configuration file must be valid UTF-8: {config_path}") from e
     conf: Dict[str, Any] = {}
 
     def optional(value):
@@ -79,7 +98,9 @@ def load_config(config_path: str) -> Dict[str, Any]:
         return value
 
     def safe_getint(section, key: str, fallback=None):
-        raw = section.get(key, fallback=None)
+        # SectionProxy.get() names this argument "fallback", while dict.get()
+        # does not accept that keyword when an optional section is absent.
+        raw = section.get(key, None)
         if raw is None:
             return fallback
         try:
@@ -90,6 +111,7 @@ def load_config(config_path: str) -> Dict[str, Any]:
     auth = cfg['auth'] if 'auth' in cfg else {}
     filters = cfg['filters'] if 'filters' in cfg else {}
     output = cfg['output'] if 'output' in cfg else {}
+    logging_config = cfg['logging'] if 'logging' in cfg else {}
 
     # Scan section
     conf['network'] = optional(scan.get('network'))
@@ -103,6 +125,12 @@ def load_config(config_path: str) -> Dict[str, Any]:
     conf['rate_limit'] = safe_getint(scan, 'rate_limit', fallback=RATE_LIMIT_UNLIMITED)
     from jesur.core.constants import TIMEOUT_HOST_DEFAULT
     conf['host_timeout'] = safe_getint(scan, 'host_timeout', fallback=TIMEOUT_HOST_DEFAULT)
+    conf['max_hosts'] = safe_getint(scan, 'max_hosts', fallback=0)
+    conf['max_duration'] = safe_getint(scan, 'max_duration', fallback=0)
+    conf['resume'] = str_to_bool(scan.get('resume', False))
+    conf['checkpoint_file'] = optional(scan.get('checkpoint_file'))
+    conf['keep_checkpoint'] = str_to_bool(scan.get('keep_checkpoint', False))
+    conf['geo_cache_ttl'] = safe_getint(scan, 'geo_cache_ttl', fallback=86400)
 
     # Auth section
     conf['username'] = optional(auth.get('username', 'guest')) or 'guest'
@@ -110,6 +138,7 @@ def load_config(config_path: str) -> Dict[str, Any]:
     conf['hashes'] = optional(auth.get('hashes', None))
     conf['domain'] = optional(auth.get('domain', 'WORKGROUP')) or 'WORKGROUP'
     conf['password_file'] = optional(auth.get('password_file'))
+    conf['prompt_password'] = str_to_bool(auth.get('prompt_password', False))
 
     # Filters section
     conf['include_ext'] = optional(filters.get('include_ext'))
@@ -122,6 +151,13 @@ def load_config(config_path: str) -> Dict[str, Any]:
     conf['exclude_shares'] = optional(filters.get('exclude_shares'))
     conf['include_admin_shares'] = str_to_bool(filters.get('include_admin_shares', False))
     conf['exclude_file'] = optional(filters.get('exclude_file'))
+    conf['patterns_file'] = optional(filters.get('patterns_file'))
+    conf['scan_archives'] = str_to_bool(filters.get('scan_archives', False))
+    conf['archive_max_members'] = safe_getint(filters, 'archive_max_members', fallback=100)
+    conf['archive_max_total_bytes'] = safe_getint(filters, 'archive_max_total_bytes', fallback=20 * 1024 * 1024)
+    conf['archive_max_member_bytes'] = safe_getint(filters, 'archive_max_member_bytes', fallback=2 * 1024 * 1024)
+    conf['archive_max_depth'] = safe_getint(filters, 'archive_max_depth', fallback=1)
+    conf['archive_max_ratio'] = safe_getint(filters, 'archive_max_ratio', fallback=100)
 
     # Output section
     conf['output_json'] = str_to_bool(output.get('output_json', False))
@@ -131,6 +167,17 @@ def load_config(config_path: str) -> Dict[str, Any]:
     conf['verbose'] = str_to_bool(output.get('verbose', False))
     conf['no_stats'] = str_to_bool(output.get('no_stats', False))
     conf['output_dir'] = optional(output.get('output_dir')) or '.'
+    conf['download_policy'] = optional(output.get('download_policy')) or 'findings'
+    conf['max_total_read_bytes'] = safe_getint(output, 'max_total_read_bytes', fallback=0)
+    conf['max_total_download_bytes'] = safe_getint(output, 'max_total_download_bytes', fallback=0)
+    conf['encrypt_output'] = str_to_bool(output.get('encrypt_output', False))
+    conf['encryption_passphrase_file'] = optional(output.get('encryption_passphrase_file'))
+    conf['no_evidence_manifest'] = not str_to_bool(output.get('evidence_manifest', True))
+
+    conf['log_file'] = optional(logging_config.get('file'))
+    conf['log_json'] = str_to_bool(logging_config.get('json', False))
+    conf['log_max_bytes'] = safe_getint(logging_config, 'max_bytes', fallback=5 * 1024 * 1024)
+    conf['log_backup_count'] = safe_getint(logging_config, 'backup_count', fallback=3)
 
     return conf
 
@@ -168,6 +215,25 @@ def validate_config(config: Dict[str, Any]) -> bool:
         host_timeout = config['host_timeout']
         if not isinstance(host_timeout, int) or host_timeout < 1:
             errors.append(f"host_timeout must be a positive integer (seconds), got: {host_timeout}")
+
+    for key in (
+        'max_hosts', 'max_duration', 'geo_cache_ttl', 'max_total_read_bytes',
+        'max_total_download_bytes', 'log_backup_count',
+    ):
+        value = config.get(key)
+        if value is not None and (not isinstance(value, int) or value < 0):
+            errors.append(f"{key} must be a non-negative integer, got: {value}")
+
+    for key in (
+        'archive_max_members', 'archive_max_total_bytes', 'archive_max_member_bytes',
+        'archive_max_depth', 'archive_max_ratio', 'log_max_bytes',
+    ):
+        value = config.get(key)
+        if value is not None and (not isinstance(value, int) or value < 1):
+            errors.append(f"{key} must be a positive integer, got: {value}")
+
+    if config.get('download_policy') not in (None, 'none', 'findings', 'all'):
+        errors.append("download_policy must be one of: none, findings, all")
     
     # Validate file size filters
     if config.get('min_size') is not None:
@@ -243,6 +309,11 @@ def validate_config(config: Dict[str, Any]) -> bool:
         elif not os.path.isfile(pf):
             errors.append(f"password_file does not exist or is not a file: {pf}")
 
+    for key in ('patterns_file', 'encryption_passphrase_file'):
+        path = config.get(key)
+        if path and (not isinstance(path, str) or not os.path.isfile(path)):
+            errors.append(f"{key} does not exist or is not a file: {path}")
+
     if errors:
         error_msg = "Configuration validation errors:\n" + "\n".join(f"  - {e}" for e in errors)
         raise ValueError(error_msg)
@@ -275,7 +346,25 @@ def _estimate_host_count(net: Union[ipaddress.IPv4Network, ipaddress.IPv6Network
         if net.prefixlen >= 31:
             return int(net.num_addresses)
         return max(0, int(net.num_addresses) - 2)
-    return max(1, int(net.num_addresses))
+    # IPv6Network.hosts() excludes the subnet-router anycast address except for
+    # /127 and /128 networks. Keep progress totals aligned with actual targets.
+    if net.prefixlen >= 127:
+        return int(net.num_addresses)
+    return max(0, int(net.num_addresses) - 1)
+
+
+def _collapse_networks(
+    networks: Iterable[Union[ipaddress.IPv4Network, ipaddress.IPv6Network]],
+) -> List[Union[ipaddress.IPv4Network, ipaddress.IPv6Network]]:
+    """Collapse duplicate/overlapping targets without mixing IP versions."""
+    ipv4: List[ipaddress.IPv4Network] = []
+    ipv6: List[ipaddress.IPv6Network] = []
+    for network in networks:
+        if isinstance(network, ipaddress.IPv4Network):
+            ipv4.append(network)
+        else:
+            ipv6.append(network)
+    return [*ipaddress.collapse_addresses(ipv4), *ipaddress.collapse_addresses(ipv6)]
 
 
 def signal_handler(sig, frame):
@@ -312,11 +401,11 @@ def load_exclude_ips(exclude_file: Optional[str]) -> Set[Union[ipaddress.IPv4Net
         Set of IPv4Network/IPv6Network objects representing excluded networks
     """
     excluded: Set[Union[ipaddress.IPv4Network, ipaddress.IPv6Network]] = set()
-    if not exclude_file or not os.path.exists(exclude_file):
+    if not exclude_file:
         return excluded
     
     try:
-        with open(exclude_file, 'r') as f:
+        with open(exclude_file, 'r', encoding='utf-8') as f:
             for line in f:
                 line = line.strip()
                 if line and not line.startswith('#'):
@@ -324,14 +413,10 @@ def load_exclude_ips(exclude_file: Optional[str]) -> Set[Union[ipaddress.IPv4Net
                         excluded.add(_parse_exclude_network_line(line))
                     except ValueError:
                         verbose_print(f"[!] Invalid exclude entry: {line}")
-    except (IOError, OSError) as e:
+    except (OSError, UnicodeError) as e:
         from jesur.utils.logger import log_error
         log_error(f"IO error loading exclude file {exclude_file}: {e}")
-        print(f"{Colors.YELLOW}[!] Error loading exclude file: {e}{Colors.RESET}")
-    except Exception as e:
-        from jesur.utils.logger import log_error
-        log_error(f"Unexpected error loading exclude file {exclude_file}: {e}", exc_info=True)
-        print(f"{Colors.YELLOW}[!] Error loading exclude file: {e}{Colors.RESET}")
+        raise ValueError(f"Cannot read exclude file {exclude_file}: {e}") from e
     
     return excluded
 
@@ -381,10 +466,54 @@ def print_statistics(stats_dict: Dict[str, Any]) -> None:
     print(f"    {Colors.DIM}└─ Downloaded:{Colors.RESET} {Colors.GREEN}{stats_dict.get('files_downloaded', 0)}{Colors.RESET}")
     print()
 
+
+def _read_secret_file(path: str, label: str) -> str:
+    try:
+        with open(path, 'r', encoding='utf-8') as secret_file:
+            value = secret_file.read().rstrip('\r\n')
+    except (OSError, UnicodeError) as e:
+        raise ValueError(f"Cannot read {label} file {path}: {e}") from e
+    if not value:
+        raise ValueError(f"{label.capitalize()} file is empty: {path}")
+    return value
+
+
+def _resolve_encryption_passphrase(args: argparse.Namespace, *, confirm: bool) -> str:
+    if getattr(args, 'encryption_passphrase_file', None):
+        return _read_secret_file(args.encryption_passphrase_file, 'encryption passphrase')
+    environment_value = os.environ.get('JESUR_ENCRYPTION_PASSPHRASE')
+    if environment_value:
+        return environment_value
+    if not sys.stdin.isatty():
+        raise ValueError(
+            'Encryption requires --encryption-passphrase-file, '
+            'JESUR_ENCRYPTION_PASSPHRASE, or an interactive terminal'
+        )
+    first = getpass.getpass('Encryption passphrase: ')
+    if not first:
+        raise ValueError('Encryption passphrase must not be empty')
+    if confirm and first != getpass.getpass('Confirm encryption passphrase: '):
+        raise ValueError('Encryption passphrases do not match')
+    return first
+
+
+def _confirm_all_downloads(args: argparse.Namespace) -> None:
+    if args.download_policy != 'all' or args.yes:
+        return
+    if not sys.stdin.isatty():
+        raise ValueError('--download-policy all requires --yes in non-interactive mode')
+    answer = input('Download every eligible remote file? Type "yes" to continue: ')
+    if answer.strip().lower() != 'yes':
+        raise ValueError('Full-share download was not confirmed')
+
 def main():
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
     context.reset_runtime_state()
+    # File/share cache entries describe a specific remote scan and must not leak
+    # into a second in-process invocation with different credentials or targets.
+    from jesur.utils.cache import cache_manager
+    cache_manager.clear_cache()
     global _shutdown_count
     _shutdown_count = 0
 
@@ -394,7 +523,7 @@ def main():
     try:
         config_values = load_config(initial_args.config)
         validate_config(config_values)
-    except (configparser.Error, ValueError) as e:
+    except (configparser.Error, OSError, ValueError) as e:
         print(f"{Colors.RED}[!] Configuration Error:{Colors.RESET}")
         print(str(e))
         sys.exit(1)
@@ -419,6 +548,9 @@ Examples:
     group.add_argument('-f', '--file', help='File containing networks in CIDR format')
     group.add_argument('--geo', help='Country code to scan (e.g., tr_TR, us_US)')
     group.add_argument('--geo-list', help='List all available country codes', action='store_true')
+    group.add_argument('--geo-cache-clear', help='Clear the persistent Geo-IP cache and exit', action='store_true')
+    group.add_argument('--validate-patterns', metavar='FILE', help='Validate a custom pattern file and exit')
+    group.add_argument('--decrypt-file', metavar='FILE', help='Decrypt a .jesurenc file and exit')
     
     # Authentication
     auth_group = parser.add_argument_group('Authentication Options')
@@ -427,6 +559,7 @@ Examples:
     auth_group.add_argument('--password-file', help='Read password from file (UTF-8); overrides -p and env', default=None)
     auth_group.add_argument('--hashes', help='NTLM hashes (LMHASH:NTHASH)', default=None)
     auth_group.add_argument('-d', '--domain', help='Domain name', default='WORKGROUP')
+    auth_group.add_argument('--prompt-password', help='Prompt for the SMB password without echo', action='store_true')
     
     # Scan options
     scan_group = parser.add_argument_group('Scan Options')
@@ -434,6 +567,12 @@ Examples:
     scan_group.add_argument('--list-shares', help='Only list shares, do not scan contents', action='store_true')
     scan_group.add_argument('--threads', help='Number of parallel connections (default: auto)', type=int)
     scan_group.add_argument('--rate-limit', help='Max IPs to scan per second (0=unlimited)', type=int, default=0)
+    scan_group.add_argument('--max-hosts', help='Maximum hosts to submit in this run (0=unlimited)', type=int, default=0)
+    scan_group.add_argument('--max-duration', help='Maximum total scan duration in seconds (0=unlimited)', type=int, default=0)
+    scan_group.add_argument('--resume', help='Resume from a compatible checkpoint', action='store_true')
+    scan_group.add_argument('--checkpoint-file', help='SQLite checkpoint path')
+    scan_group.add_argument('--keep-checkpoint', help='Keep checkpoint after a complete scan', action='store_true')
+    scan_group.add_argument('--geo-cache-ttl', help='Geo-IP cache lifetime in seconds (0=always refresh)', type=int, default=86400)
     
     # Filtering options
     filter_group = parser.add_argument_group('Filtering Options')
@@ -447,6 +586,13 @@ Examples:
     filter_group.add_argument('--exclude-shares', help='Shares to exclude (comma-separated, e.g., IPC$,ADMIN$)', type=str)
     filter_group.add_argument('--include-admin-shares', help='Include administrative shares (C$, ADMIN$, etc.)', action='store_true')
     filter_group.add_argument('--exclude-file', help='File containing IPs/networks to exclude')
+    filter_group.add_argument('--patterns-file', help='Validated custom detection pattern JSON file')
+    filter_group.add_argument('--scan-archives', help='Analyze bounded ZIP/TAR members', action='store_true')
+    filter_group.add_argument('--archive-max-members', type=int, default=100, help='Maximum members analyzed per archive')
+    filter_group.add_argument('--archive-max-total-bytes', type=int, default=20 * 1024 * 1024, help='Maximum expanded bytes analyzed per archive')
+    filter_group.add_argument('--archive-max-member-bytes', type=int, default=2 * 1024 * 1024, help='Maximum bytes analyzed per archive member')
+    filter_group.add_argument('--archive-max-depth', type=int, default=1, help='Maximum nested archive depth')
+    filter_group.add_argument('--archive-max-ratio', type=int, default=100, help='Maximum ZIP expansion ratio')
     
     # Output options
     output_group = parser.add_argument_group('Output Options')
@@ -457,14 +603,41 @@ Examples:
     output_group.add_argument('--verbose', '-v', help='Verbose mode - detailed output', action='store_true')
     output_group.add_argument('--no-stats', help='Do not print statistics', action='store_true')
     output_group.add_argument('--output-dir', help='Base directory for out_download/ and reports/', default='.')
+    output_group.add_argument('--download-policy', choices=('none', 'findings', 'all'), default='findings', help='Evidence download policy')
+    output_group.add_argument('--no-download', action='store_true', help='Alias for --download-policy none')
+    output_group.add_argument('--yes', action='store_true', help='Confirm high-impact non-interactive operations')
+    output_group.add_argument('--max-total-read-bytes', type=int, default=0, help='Global content-read budget (0=unlimited)')
+    output_group.add_argument('--max-total-download-bytes', type=int, default=0, help='Global evidence-download budget (0=unlimited)')
+    output_group.add_argument('--no-evidence-manifest', action='store_true', help='Do not create the SHA-256 evidence manifest')
+    output_group.add_argument('--encrypt-output', action='store_true', help='Replace reports and evidence with AES-GCM encrypted files')
+    output_group.add_argument('--encryption-passphrase-file', help='Read the output encryption passphrase from a UTF-8 file')
+    output_group.add_argument('--decrypt-destination', help='Destination for --decrypt-file')
+
+    logging_group = parser.add_argument_group('Logging Options')
+    logging_group.add_argument('--log-file', help='Write rotating logs to this file')
+    logging_group.add_argument('--log-json', action='store_true', help='Use structured JSON log records')
+    logging_group.add_argument('--log-max-bytes', type=int, default=5 * 1024 * 1024, help='Rotate the log after this many bytes')
+    logging_group.add_argument('--log-backup-count', type=int, default=3, help='Number of rotated logs to retain')
     parser.add_argument('--host-timeout', help='Per-host timeout (seconds)', type=int)
 
     parser.set_defaults(**config_values)
     args = parser.parse_args(remaining_argv)
     args.output_name = safe_output_name(args.output_name)
+    if args.no_download:
+        args.download_policy = 'none'
+
+    # Config values are validated before parser construction, but CLI values can
+    # override them. Validate the effective configuration as well.
+    try:
+        validate_config(vars(args))
+    except ValueError as e:
+        parser.error(str(e))
 
     # Fill positional network from config if missing
-    if not any([args.network, args.file, args.geo, args.geo_list]):
+    special_operation = any(
+        [args.geo_list, args.geo_cache_clear, args.validate_patterns, args.decrypt_file]
+    )
+    if not any([args.network, args.file, args.geo, special_operation]):
         if config_values.get('network'):
             args.network = config_values.get('network')
         elif config_values.get('file'):
@@ -472,23 +645,64 @@ Examples:
         elif config_values.get('geo'):
             args.geo = config_values.get('geo')
 
-    if not any([args.network, args.file, args.geo, args.geo_list]):
-        parser.error('One of network, --file, --geo or --geo-list must be provided (CLI or config).')
+    if not any([args.network, args.file, args.geo, special_operation]):
+        parser.error('A scan target or standalone maintenance operation must be provided.')
 
     # Set global verbosity
     context.verbose_mode = args.verbose
     context.quiet_mode = args.quiet
 
+    if args.validate_patterns:
+        from jesur.core.analyzer import read_pattern_config
+        try:
+            normalized_patterns = read_pattern_config(args.validate_patterns)
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as e:
+            parser.error(f"Invalid pattern file: {e}")
+        print(
+            f"Pattern file is valid (schema {normalized_patterns['schema_version']}, "
+            f"{len(normalized_patterns['patterns'])} custom patterns)."
+        )
+        return
+
+    if args.geo_cache_clear:
+        from jesur.utils.cache import cache_manager
+        removed = cache_manager.clear_geo_ip_cache()
+        print('Geo-IP cache cleared.' if removed else 'Geo-IP cache was already empty.')
+        return
+
+    if args.decrypt_file:
+        from jesur.utils.encryption import decrypt_file
+        try:
+            passphrase = _resolve_encryption_passphrase(args, confirm=False)
+            destination = args.decrypt_destination
+            if not destination:
+                destination = (
+                    args.decrypt_file[:-9]
+                    if args.decrypt_file.endswith('.jesurenc')
+                    else f"{args.decrypt_file}.decrypted"
+                )
+            if os.path.exists(destination) and not args.yes:
+                raise ValueError('Decrypt destination exists; use --yes to replace it')
+            decrypted = decrypt_file(args.decrypt_file, destination, passphrase)
+        except (OSError, ValueError) as e:
+            parser.error(str(e))
+        print(f"Decrypted file: {decrypted}")
+        return
+
     if args.geo_list:
         list_country_codes()
-        sys.exit(0)
+        return
 
     if getattr(args, 'password_file', None):
-        if not os.path.isfile(args.password_file):
-            print(f"{Colors.RED}[!] password file not found: {args.password_file}{Colors.RESET}")
+        try:
+            args.password = _read_secret_file(args.password_file, 'password')
+        except ValueError as e:
+            print(f"{Colors.RED}[!] {e}{Colors.RESET}")
             sys.exit(1)
-        with open(args.password_file, 'r', encoding='utf-8') as pf:
-            args.password = pf.read().strip()
+    elif args.prompt_password and not args.hashes:
+        if not sys.stdin.isatty():
+            parser.error('--prompt-password requires an interactive terminal')
+        args.password = getpass.getpass('SMB password: ')
     elif not args.password and os.environ.get('JESUR_PASSWORD'):
         args.password = os.environ['JESUR_PASSWORD']
 
@@ -500,6 +714,38 @@ Examples:
     except OSError as e:
         print(f"{Colors.RED}[!] Cannot create output directories under {out_base}: {e}{Colors.RESET}")
         sys.exit(1)
+
+    scan_id = uuid.uuid4().hex
+    context.scan_id = scan_id
+    context.log_json = args.log_json
+    from jesur.utils.logger import configure_logging, log_info
+    try:
+        configure_logging(
+            scan_id=scan_id,
+            log_file=args.log_file,
+            json_format=args.log_json,
+            max_bytes=args.log_max_bytes,
+            backup_count=args.log_backup_count,
+        )
+        _confirm_all_downloads(args)
+    except (OSError, ValueError) as e:
+        parser.error(str(e))
+    log_info(f"Scan initialized with ID {scan_id}")
+
+    encryption_passphrase = None
+    if args.encrypt_output:
+        try:
+            encryption_passphrase = _resolve_encryption_passphrase(args, confirm=True)
+        except ValueError as e:
+            parser.error(str(e))
+
+    if args.patterns_file:
+        from jesur.core.analyzer import configure_pattern_file
+        try:
+            configure_pattern_file(args.patterns_file)
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as e:
+            parser.error(f"Invalid pattern file: {e}")
+        context.pattern_file = os.path.abspath(args.patterns_file)
 
     # Parse filters
     def normalize_extensions(ext_str):
@@ -530,6 +776,13 @@ Examples:
         'filename_pattern': compiled_filename_pattern,
         'exclude_shares': set(s.upper().strip() for s in args.exclude_shares.split(',') if s.strip()) if args.exclude_shares else set(),
         'include_admin_shares': args.include_admin_shares,
+        'download_policy': args.download_policy,
+        'scan_archives': args.scan_archives,
+        'archive_max_members': args.archive_max_members,
+        'archive_max_total_bytes': args.archive_max_total_bytes,
+        'archive_max_member_bytes': args.archive_max_member_bytes,
+        'archive_max_depth': args.archive_max_depth,
+        'archive_max_ratio': args.archive_max_ratio,
     }
     
     # Debug: Show parsed filters
@@ -551,7 +804,7 @@ Examples:
 
     # Add default admin shares to exclude if not explicitly included
     if not scan_filters['include_admin_shares']:
-        scan_filters['exclude_shares'].update(['IPC$', 'ADMIN$', 'C$', 'D$', 'E$', 'USERS'])
+        scan_filters['exclude_shares'].update(DEFAULT_ADMIN_SHARES)
     
     # Store filters in context for scanner to access
     context.scan_filters = scan_filters
@@ -565,7 +818,7 @@ Examples:
             else:
                 nt_hash = args.hashes
                 lm_hash = "00000000000000000000000000000000"
-        except (ValueError, AttributeError) as e:
+        except (ValueError, AttributeError):
             from jesur.utils.errors import ErrorMessages
             print(f"{Colors.RED}[!] Error: Invalid hash format.{Colors.RESET}")
             print(ErrorMessages.format(ErrorMessages.CONFIG_INVALID_HASH_FORMAT))
@@ -577,7 +830,11 @@ Examples:
             sys.exit(1)
 
     # Load excluded IPs
-    excluded_networks = load_exclude_ips(args.exclude_file)
+    try:
+        excluded_networks = load_exclude_ips(args.exclude_file)
+    except ValueError as e:
+        print(f"{Colors.RED}[-] {e}{Colors.RESET}")
+        sys.exit(1)
     if excluded_networks:
         verbose_print(f"[*] Loaded {len(excluded_networks)} excluded networks")
 
@@ -586,15 +843,20 @@ Examples:
     total_hosts = 0
     
     if args.geo:
-        country_code = args.geo.split('_')[0].upper()
-        networks = get_country_ip_ranges(country_code)
+        # Accept both ISO country codes ("TR") and locale-like values
+        # documented by JESUR ("tr_TR", "uk_GB").
+        country_code = args.geo.rsplit('_', 1)[-1].upper()
+        networks = get_country_ip_ranges(
+            country_code,
+            cache_ttl_seconds=args.geo_cache_ttl,
+        )
         if not networks:
             print(f"[-] No IP ranges found for {country_code}")
             sys.exit(1)
         total_hosts = sum(_estimate_host_count(net) for net in networks)
     elif args.file:
         try:
-            with open(args.file, 'r') as f:
+            with open(args.file, 'r', encoding='utf-8') as f:
                 for line in f:
                     line = line.strip()
                     if line and not line.startswith('#'):
@@ -604,8 +866,8 @@ Examples:
                             total_hosts += _estimate_host_count(net)
                         except ValueError as e:
                             print(f"[-] Invalid network: {line} ({e})")
-        except FileNotFoundError:
-            print(f"[-] File not found: {args.file}")
+        except (OSError, UnicodeError) as e:
+            print(f"[-] Cannot read target file {args.file}: {e}")
             sys.exit(1)
         if not networks:
             print(f"{Colors.RED}[-] No valid networks in file: {args.file}{Colors.RESET}")
@@ -619,9 +881,73 @@ Examples:
             print(f"[-] Invalid network format: {args.network} ({e})")
             sys.exit(1)
 
+    # A target file can contain duplicate or overlapping networks. Collapsing
+    # them avoids duplicate SMB sessions, downloads, and inflated statistics.
+    networks = _collapse_networks(networks)
+    total_hosts = sum(_estimate_host_count(net) for net in networks)
+
+    from jesur.core.budget import ScanBudget
+    budget_deadline = (
+        time.monotonic() + args.max_duration if args.max_duration > 0 else None
+    )
+    budget_manager = None
+    if args.max_total_read_bytes > 0 or args.max_total_download_bytes > 0:
+        budget_manager = multiprocessing.get_context('spawn').Manager()
+        budget_state = budget_manager.dict(bytes_read=0, bytes_downloaded=0)
+        budget_lock = budget_manager.RLock()
+    else:
+        budget_state = None
+        budget_lock = None
+    scan_budget = ScanBudget(
+        max_read_bytes=args.max_total_read_bytes,
+        max_download_bytes=args.max_total_download_bytes,
+        deadline=budget_deadline,
+        state=budget_state,
+        lock=budget_lock,
+    )
+    context.scan_budget = scan_budget
+
+    checkpoint_store = None
+    checkpoint_hosts: Set[str] = set()
+    checkpoint_path = args.checkpoint_file
+    if (args.resume or args.keep_checkpoint) and not checkpoint_path:
+        checkpoint_path = os.path.join(out_base, '.jesur-checkpoint.sqlite3')
+    if checkpoint_path:
+        from jesur.utils.checkpoint import CheckpointStore, checkpoint_fingerprint
+        auth_material = ':'.join(
+            [args.username, args.domain, args.password or '', lm_hash or '', nt_hash or '']
+        )
+        fingerprint = checkpoint_fingerprint(
+            {
+                'networks': [str(network) for network in networks],
+                'share': args.share,
+                'list_shares': args.list_shares,
+                'filters': {
+                    key: (
+                        sorted(value)
+                        if isinstance(value, set)
+                        else value.pattern
+                        if isinstance(value, re.Pattern)
+                        else value
+                    )
+                    for key, value in scan_filters.items()
+                },
+                'auth': hashlib.sha256(auth_material.encode('utf-8')).hexdigest(),
+            }
+        )
+        try:
+            checkpoint_store = CheckpointStore(
+                checkpoint_path,
+                fingerprint,
+                resume=args.resume,
+            )
+            checkpoint_hosts = checkpoint_store.completed_hosts()
+        except (OSError, ValueError, sqlite3.Error) as e:
+            parser.error(f"Cannot initialize checkpoint: {e}")
+
     # Threading calc
     from jesur.core.constants import (
-        MAX_THREADS, MIN_THREADS, DEFAULT_THREADS_SMALL_NETWORK,
+        MAX_THREADS, DEFAULT_THREADS_SMALL_NETWORK,
         DEFAULT_THREADS_MEDIUM_NETWORK, SMALL_NETWORK_THRESHOLD,
         MEDIUM_NETWORK_THRESHOLD
     )
@@ -654,6 +980,8 @@ Examples:
 
     # Execution
     completed_hosts = 0
+    resumed_hosts = 0
+    security_assessments: List[Dict[str, Any]] = []
     start_time = time.time()
     scan_stats.start_time = start_time
     from jesur.core.constants import TIMEOUT_HOST_DEFAULT
@@ -664,6 +992,9 @@ Examples:
     rate_limit_delay = 1.0 / args.rate_limit if args.rate_limit > 0 else 0
     skipped_hosts = 0
     submitted_hosts = 0
+    failed_hosts = 0
+    scan_fully_completed = False
+    budget_stopped = False
     
     # Import scanner
     from jesur.core.process_scanner import scan_host_with_timeout
@@ -673,14 +1004,15 @@ Examples:
     # Progress monitor
     import threading
     completed_lock = threading.Lock()
+    monitor_stop = threading.Event()
     def get_completed():
         with completed_lock:
-            return completed_hosts + skipped_hosts
+            return completed_hosts + skipped_hosts + resumed_hosts
     
     from jesur.core.constants import PROGRESS_UPDATE_INTERVAL, PROGRESS_MONITOR_SLEEP
     def progress_monitor():
-        last_monitor_update = 0
-        while not shutdown_flag.is_set():
+        last_monitor_update = 0.0
+        while not monitor_stop.is_set() and not shutdown_flag.is_set():
             current_time = time.time()
             if (current_time - last_monitor_update) >= PROGRESS_UPDATE_INTERVAL:
                 last_monitor_update = current_time
@@ -719,14 +1051,19 @@ Examples:
     try:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             future_to_ip = {}
-            future_start = {}
 
             def iter_target_ips():
+                nonlocal resumed_hosts
                 for net in networks:
                     for ip in net.hosts():
                         if shutdown_flag.is_set():
                             return
-                        yield str(ip)
+                        ip_text = str(ip)
+                        if ip_text in checkpoint_hosts:
+                            with completed_lock:
+                                resumed_hosts += 1
+                            continue
+                        yield ip_text
 
             def submit_scan(ip: str):
                 nonlocal last_submit_time, submitted_hosts
@@ -738,10 +1075,19 @@ Examples:
                     last_submit_time = time.time()
 
                 scan_status.update(ip=ip, action="Scanning...")
+                effective_timeout = host_timeout
+                if budget_deadline is not None:
+                    effective_timeout = max(
+                        1,
+                        min(
+                            host_timeout,
+                            math.ceil(max(0.0, budget_deadline - time.monotonic())),
+                        ),
+                    )
                 future = executor.submit(
                     scan_host_with_timeout,
                     ip=ip,
-                    timeout=host_timeout,
+                    timeout=effective_timeout,
                     target_share=args.share,
                     list_shares_only=args.list_shares,
                     username=args.username,
@@ -751,25 +1097,27 @@ Examples:
                     nt_hash=nt_hash
                 )
                 future_to_ip[future] = ip
-                future_start[future] = time.time()
                 submitted_hosts += 1
 
             def collect_future(future):
-                nonlocal completed_hosts
+                nonlocal completed_hosts, failed_hosts
                 ip = future_to_ip.pop(future)
-                future_start.pop(future, None)
                 try:
                     scan_result = future.result()
                 except (ConnectionError, TimeoutError, OSError) as e:
+                    failed_hosts += 1
                     from jesur.utils.logger import log_debug
                     log_debug(f"Network error scanning {ip}: {e}")
                     verbose_print(f"[-] Error scanning {ip}: {e}")
                 except Exception as e:
+                    failed_hosts += 1
                     from jesur.utils.logger import log_error
                     log_error(f"Unexpected error scanning {ip}: {e}", exc_info=True)
                     verbose_print(f"[-] Error scanning {ip}: {e}")
                 else:
                     if scan_result['success']:
+                        if scan_result.get('security'):
+                            security_assessments.append(scan_result['security'])
                         if scan_result['results']:
                             with context.results_lock:
                                 results.extend(scan_result['results'])
@@ -790,7 +1138,10 @@ Examples:
                                 bytes_read=stats.get('bytes_read', 0),
                                 files_downloaded=stats.get('files_downloaded', 0)
                             )
+                        if checkpoint_store is not None:
+                            checkpoint_store.mark_completed([ip])
                     elif scan_result.get('error'):
+                        failed_hosts += 1
                         verbose_print(f"[-] Error scanning {ip}: {scan_result['error']}")
                 finally:
                     with completed_lock:
@@ -803,6 +1154,14 @@ Examples:
 
             while (future_to_ip or not exhausted) and not shutdown_flag.is_set():
                 while not exhausted and len(future_to_ip) < max_pending and not shutdown_flag.is_set():
+                    if scan_budget.time_exhausted():
+                        exhausted = True
+                        budget_stopped = True
+                        break
+                    if args.max_hosts > 0 and submitted_hosts >= args.max_hosts:
+                        exhausted = True
+                        budget_stopped = True
+                        break
                     try:
                         ip = next(host_iter)
                     except StopIteration:
@@ -822,7 +1181,7 @@ Examples:
                         break
                     continue
 
-                done, not_done = wait(
+                done, _ = wait(
                     list(future_to_ip.keys()),
                     timeout=0.5,
                     return_when=FIRST_COMPLETED,
@@ -831,28 +1190,25 @@ Examples:
                 for future in done:
                     collect_future(future)
 
-                now = time.time()
-                for future in list(not_done):
-                    start = future_start.get(future, start_time)
-                    if now - start > host_timeout:
-                        ip = future_to_ip.get(future)
-                        future.cancel()
-                        verbose_print(f"[-] Host timeout reached for {ip} ({host_timeout}s), cancelling.")
-                        future_to_ip.pop(future, None)
-                        future_start.pop(future, None)
-                        with completed_lock:
-                            completed_hosts += 1
-                        scan_stats.increment(hosts_scanned=1)
+            scan_fully_completed = (
+                exhausted
+                and not budget_stopped
+                and not shutdown_flag.is_set()
+                and not future_to_ip
+                and failed_hosts == 0
+            )
 
             if submitted_hosts == 0 and not shutdown_flag.is_set():
-                if skipped_hosts:
+                if resumed_hosts:
+                    quiet_print(f"{Colors.GREEN}[*] All target hosts were already completed in the checkpoint.{Colors.RESET}")
+                elif skipped_hosts:
                     quiet_print(f"{Colors.YELLOW}[*] All generated target hosts were excluded.{Colors.RESET}")
                 else:
                     quiet_print(f"{Colors.YELLOW}[*] No target hosts were generated from the requested networks.{Colors.RESET}")
             
             if shutdown_flag.is_set():
-                for f in future_to_ip:
-                    f.cancel()
+                for pending_future in future_to_ip:
+                    pending_future.cancel()
                 executor.shutdown(wait=False, cancel_futures=True)
                 if not args.quiet:
                     print(f"\n{Colors.YELLOW}[!] Shutdown requested, stopping...{Colors.RESET}")
@@ -867,10 +1223,39 @@ Examples:
         print(f"\n{Colors.RED}[-] Error: {e}{Colors.RESET}")
         if args.verbose:
             traceback.print_exc()
+    finally:
+        monitor_stop.set()
+        if monitor_thread.is_alive():
+            monitor_thread.join(timeout=PROGRESS_MONITOR_SLEEP * 2 + 0.1)
+
+    if checkpoint_store is not None:
+        try:
+            if scan_fully_completed and not args.keep_checkpoint:
+                checkpoint_store.remove()
+            else:
+                checkpoint_store.close()
+        except (OSError, sqlite3.Error) as e:
+            from jesur.utils.logger import log_error
+            log_error(f"Cannot finalize checkpoint: {e}")
 
 
     # Force flag end time and report
     scan_stats.end_time = time.time()
+    stats_snapshot = scan_stats.get_stats()
+    stats_snapshot['scan_id'] = scan_id
+    stats_snapshot['resumed_hosts'] = resumed_hosts
+    stats_snapshot['smb_security'] = security_assessments
+    budget_usage = scan_budget.snapshot()
+    stats_snapshot['budgets'] = {
+        'max_hosts': args.max_hosts,
+        'max_duration': args.max_duration,
+        'max_total_read_bytes': args.max_total_read_bytes,
+        'max_total_download_bytes': args.max_total_download_bytes,
+        'bytes_read_reserved': budget_usage['bytes_read'],
+        'bytes_downloaded_reserved': budget_usage['bytes_downloaded'],
+        'stopped_by_budget': budget_stopped,
+        'failed_hosts': failed_hosts,
+    }
     
     if not args.quiet:
         print(f"\n\n{Colors.GREEN}[*] Scan completed/interrupted.{Colors.RESET}", flush=True)
@@ -878,7 +1263,7 @@ Examples:
     # Print statistics
     if not args.no_stats and not args.quiet:
         try:
-            print_statistics(scan_stats.get_stats())
+            print_statistics(stats_snapshot)
         except Exception as e:
             from jesur.utils.logger import log_error
             log_error(f"Error printing statistics: {e}", exc_info=True)
@@ -886,16 +1271,18 @@ Examples:
                 print(f"{Colors.YELLOW}[!] Error printing stats: {e}{Colors.RESET}")
     
     # Save reports with timeout protection
+    reports_dir = os.path.join(out_base, 'reports')
+    generated_report_files: List[str] = []
     try:
         if not args.list_shares and (results or all_files):
-            quiet_print(f"[*] Saving reports...")
-            reports_dir = os.path.join(out_base, 'reports')
+            quiet_print("[*] Saving reports...")
             download_href_prefix = '../out_download/'
             report_html, _ = save_results(
-                all_files, results, args.output_name, args, scan_stats.get_stats(),
+                all_files, results, args.output_name, args, stats_snapshot,
                 reports_dir=reports_dir, download_href_prefix=download_href_prefix,
             )
             if report_html:
+                generated_report_files.append(report_html)
                 quiet_print(f"{Colors.GREEN}[+] HTML report:{Colors.RESET} {report_html}")
             
             # Export to JSON
@@ -903,18 +1290,21 @@ Examples:
                 filenames = get_export_filenames(args.output_name, 'json')
                 if all_files:
                     json_path = os.path.join(reports_dir, filenames['files'])
-                    json_file = export_to_json(all_files, scan_stats.get_stats(), json_path)
+                    json_file = export_to_json(all_files, stats_snapshot, json_path)
                     if json_file:
+                        generated_report_files.append(json_file)
                         quiet_print(f"{Colors.GREEN}[+] JSON (files):{Colors.RESET} {json_file}")
                 if results:
                     json_path_s = os.path.join(reports_dir, filenames['sensitive'])
-                    json_sensitive = export_to_json(results, scan_stats.get_stats(), json_path_s)
+                    json_sensitive = export_to_json(results, stats_snapshot, json_path_s)
                     if json_sensitive:
+                        generated_report_files.append(json_sensitive)
                         quiet_print(f"{Colors.GREEN}[+] JSON (sensitive):{Colors.RESET} {json_sensitive}")
                 
                 stats_path = os.path.join(reports_dir, filenames['stats'])
-                stats_file = export_statistics(scan_stats.get_stats(), stats_path)
+                stats_file = export_statistics(stats_snapshot, stats_path)
                 if stats_file:
+                    generated_report_files.append(stats_file)
                     quiet_print(f"{Colors.GREEN}[+] Statistics:{Colors.RESET} {stats_file}")
             
             # Export to CSV
@@ -924,11 +1314,13 @@ Examples:
                     csv_path = os.path.join(reports_dir, filenames['files'])
                     csv_file = export_to_csv(all_files, csv_path, 'files')
                     if csv_file:
+                        generated_report_files.append(csv_file)
                         quiet_print(f"{Colors.GREEN}[+] CSV (files):{Colors.RESET} {csv_file}")
                 if results:
                     csv_path_s = os.path.join(reports_dir, filenames['sensitive'])
                     csv_sensitive = export_to_csv(results, csv_path_s, 'sensitive')
                     if csv_sensitive:
+                        generated_report_files.append(csv_sensitive)
                         quiet_print(f"{Colors.GREEN}[+] CSV (sensitive):{Colors.RESET} {csv_sensitive}")
         else:
             quiet_print(f"{Colors.YELLOW}[*] No report generated (List shares mode or no results).{Colors.RESET}")
@@ -944,6 +1336,52 @@ Examples:
         print(f"\n{Colors.RED}[!] Error saving reports: {e}{Colors.RESET}")
         if args.verbose:
             traceback.print_exc()
+
+    downloaded_paths: List[str] = []
+    download_root = os.path.abspath(os.path.join(out_base, 'out_download'))
+    for result in results:
+        relative_download = result.get('downloaded_file')
+        if not relative_download:
+            continue
+        candidate = os.path.abspath(os.path.join(download_root, str(relative_download)))
+        if (
+            os.path.commonpath((download_root, candidate)) == download_root
+            and os.path.isfile(candidate)
+            and not os.path.islink(candidate)
+            and candidate not in downloaded_paths
+        ):
+            downloaded_paths.append(candidate)
+
+    if downloaded_paths and not args.no_evidence_manifest:
+        from jesur.utils.evidence import write_evidence_manifest
+        manifest_path = os.path.join(reports_dir, f"{args.output_name}_evidence_manifest.json")
+        try:
+            write_evidence_manifest(results, out_base, manifest_path, scan_id)
+            generated_report_files.append(manifest_path)
+            quiet_print(f"{Colors.GREEN}[+] Evidence manifest:{Colors.RESET} {manifest_path}")
+        except OSError as e:
+            from jesur.utils.logger import log_error
+            log_error(f"Cannot write evidence manifest: {e}")
+            print(f"{Colors.RED}[!] Cannot write evidence manifest: {e}{Colors.RESET}")
+
+    if args.encrypt_output and encryption_passphrase:
+        from jesur.utils.encryption import encrypt_file
+        try:
+            encrypted_files = [
+                encrypt_file(path, encryption_passphrase)
+                for path in [*downloaded_paths, *generated_report_files]
+                if os.path.isfile(path)
+            ]
+            quiet_print(
+                f"{Colors.GREEN}[+] Encrypted output files:{Colors.RESET} {len(encrypted_files)}"
+            )
+        except (OSError, ValueError) as e:
+            from jesur.utils.logger import log_error
+            log_error(f"Output encryption failed: {e}", exc_info=True)
+            print(f"{Colors.RED}[!] Output encryption failed: {e}{Colors.RESET}")
+
+    if budget_manager is not None:
+        budget_manager.shutdown()
 
 
 if __name__ == "__main__":

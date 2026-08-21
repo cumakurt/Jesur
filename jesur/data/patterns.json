@@ -1,4 +1,5 @@
 {
+  "schema_version": 1,
   "patterns": {},
   "false_positives": [],
   "security_keywords": ""

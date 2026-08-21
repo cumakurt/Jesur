@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from jesur import __version__
 from jesur.utils.common import normalize_smb_path
+from jesur.utils.files import atomic_text_writer
 
 DEVELOPER_INFO = {
     "name": "Cuma KURT",
@@ -90,6 +91,7 @@ def _render_fallback_html(
         f"<p><strong>Generated:</strong> {escape(formatted_timestamp)}</p>",
         f"<p><strong>Network:</strong> {network}</p>",
         f"<p><strong>User:</strong> {username}@{domain}</p>",
+        f"<p><strong>Scan ID:</strong> {escape(str(stats.get('scan_id', 'unassigned')))}</p>",
         "<h2>Summary</h2>",
         "<ul>",
         f"<li>Hosts scanned: {stats.get('hosts_scanned', 0)}</li>",
@@ -97,9 +99,25 @@ def _render_fallback_html(
         f"<li>Files scanned: {len(all_files)}</li>",
         f"<li>Sensitive findings: {len(sensitive_results)}</li>",
         "</ul>",
+        "<h2>SMB security posture</h2>",
+        "<table><thead><tr><th>Host</th><th>Protocol</th><th>NTLM</th><th>Signing supported</th><th>Signing required</th><th>Risk</th></tr></thead><tbody>",
+    ]
+    for security in stats.get('smb_security', []):
+        lines.append(
+            "<tr>"
+            f"<td>{escape(str(security.get('ip', '')))}</td>"
+            f"<td>{escape(str(security.get('protocol', 'unknown')))}</td>"
+            f"<td>{escape(str(security.get('ntlm_version', 'unknown')))}</td>"
+            f"<td>{escape(str(security.get('signing_supported', False)))}</td>"
+            f"<td>{escape(str(security.get('signing_required', False)))}</td>"
+            f"<td>{escape(str(security.get('risk', 'informational')))}</td>"
+            "</tr>"
+        )
+    lines.extend([
+        "</tbody></table>",
         "<h2>Accessed files</h2>",
         "<table><thead><tr><th>IP</th><th>Share</th><th>Path</th><th>Size</th><th>Severity</th></tr></thead><tbody>",
-    ]
+    ])
     for file_info in all_files:
         lines.append(
             "<tr>"
@@ -117,11 +135,14 @@ def _render_fallback_html(
         "<table><thead><tr><th>IP</th><th>Share</th><th>Path</th><th>Severity</th><th>Category</th><th>Match</th></tr></thead><tbody>",
     ])
     for result in sensitive_results:
+        display_path = str(result.get('path', ''))
+        if result.get('archive_member'):
+            display_path += f"!{result['archive_member']}"
         lines.append(
             "<tr>"
             f"<td>{escape(str(result.get('ip', '')))}</td>"
             f"<td>{escape(str(result.get('share', '')))}</td>"
-            f"<td>{escape(str(result.get('path', '')))}</td>"
+            f"<td>{escape(display_path)}</td>"
             f"<td>{escape(str(result.get('severity', 'Medium')))}</td>"
             f"<td>{escape(str(result.get('category', '')))}</td>"
             f"<td>{escape(str(result.get('match', '')))}</td>"
@@ -258,7 +279,7 @@ def save_results(
             sensitive_results=sensitive_results,
             stats=stats,
         )
-    with open(report_path, "w", encoding="utf-8") as f:
+    with atomic_text_writer(report_path) as f:
         f.write(html)
 
     return report_path, None

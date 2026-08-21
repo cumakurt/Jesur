@@ -29,18 +29,13 @@ TIMEOUT_CHUNK_MAX = 3
 MAX_FILE_SIZE_DEFAULT = 10 * 1024 * 1024  # 10MB
 MAX_READ_BYTES_DEFAULT = 1024 * 1024  # 1MB
 CHUNK_SIZE_DEFAULT = 512 * 1024  # 512KB
-MAX_CACHE_FILE_SIZE = 10 * 1024 * 1024  # 10MB per file
 LARGE_FILE_THRESHOLD = 10 * 1024 * 1024  # 10MB
-
-# Cache constants
-MAX_FILE_CACHE_SIZE = 1000
-MAX_SHARE_CACHE_SIZE = 500
-MAX_MEMORY_MB = 500
-CACHE_CLEANUP_THRESHOLD = 0.7  # Cleanup when 70% full
-CACHE_CLEANUP_TARGET = 0.8  # Cleanup to 80%
 
 # Pattern matching constants
 MAX_MATCHES_PER_CATEGORY = 20
+
+# Share traversal safety
+MAX_DIRECTORY_DEPTH = 128
 
 # Retry configuration
 RETRY_MAX_ATTEMPTS = 3
@@ -49,7 +44,9 @@ RETRY_MAX_DELAY = 10
 RETRY_EXPONENTIAL_BASE = 2
 
 # Connection pool constants
-MAX_CONNECTIONS_DEFAULT = 50
+# The executor already bounds active hosts. Keep the pool ceiling aligned so
+# valid --threads values do not block inside a second, hidden 50-host queue.
+MAX_CONNECTIONS_DEFAULT = MAX_THREADS
 
 # SMB ports
 SMB_PORT_DIRECT = 445

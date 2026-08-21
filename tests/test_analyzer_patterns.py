@@ -1,5 +1,71 @@
 """Content pattern detection (defaults + patterns.json)."""
+import io
+import json
+import sys
+import zipfile
+from types import SimpleNamespace
+
+import pytest
+
 from jesur.core import analyzer
+
+
+def test_pattern_config_rejects_invalid_shape():
+    with pytest.raises(ValueError, match="JSON object"):
+        analyzer._normalize_pattern_config([])
+
+
+def test_pattern_config_keeps_valid_regexes_and_skips_invalid_ones():
+    normalized = analyzer._normalize_pattern_config(
+        {
+            "patterns": {"valid": r"secret=\w+", "broken": "["},
+            "false_positives": [r"example", "("],
+            "security_keywords": "[",
+        }
+    )
+
+    assert normalized == {
+        "schema_version": 1,
+        "patterns": {"valid": r"secret=\w+"},
+        "false_positives": [r"example"],
+        "security_keywords": "",
+    }
+
+
+def test_custom_pattern_file_validation_is_strict(tmp_path):
+    pattern_file = tmp_path / "patterns.json"
+    pattern_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "patterns": {"valid": "secret", "broken": "["},
+                "false_positives": [],
+                "security_keywords": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="Invalid custom pattern 'broken'"):
+        analyzer.read_pattern_config(str(pattern_file))
+
+
+def test_pattern_file_rejects_unsupported_schema(tmp_path):
+    pattern_file = tmp_path / "patterns.json"
+    pattern_file.write_text('{"schema_version": 2}', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Unsupported patterns schema_version"):
+        analyzer.read_pattern_config(str(pattern_file))
+
+
+def test_pattern_file_rejects_unknown_fields(tmp_path):
+    pattern_file = tmp_path / "patterns.json"
+    pattern_file.write_text(
+        '{"schema_version": 1, "pattern": {}}', encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="Unknown pattern configuration fields: pattern"):
+        analyzer.read_pattern_config(str(pattern_file))
 
 
 def test_password_line_detected_in_txt_even_if_octet_stream():
@@ -112,3 +178,87 @@ def test_ruby_module_password_not_matched():
         raw, 'text/x-ruby', '10.0.0.1', filename='tasks.rb'
     )
     assert not any(m['category'] == 'password_assignment' for m in matches)
+
+
+def test_xlsx_extraction_streams_and_closes_workbook(monkeypatch):
+    calls = {}
+
+    class Worksheet:
+        def iter_rows(self):
+            return [[SimpleNamespace(value="password = secret123")]]
+
+    class Workbook:
+        sheetnames = ["Sheet1"]
+
+        def __init__(self):
+            self.closed = False
+
+        def __getitem__(self, name):
+            return Worksheet()
+
+        def close(self):
+            self.closed = True
+
+    workbook = Workbook()
+
+    def load_workbook(stream, **kwargs):
+        calls.update(kwargs)
+        return workbook
+
+    monkeypatch.setitem(
+        sys.modules, "openpyxl", SimpleNamespace(load_workbook=load_workbook)
+    )
+
+    assert analyzer.extract_xlsx_content(b"xlsx") == "password = secret123"
+    assert calls == {"data_only": True, "read_only": True}
+    assert workbook.closed is True
+
+
+def test_bounded_zip_analysis_finds_sensitive_member():
+    archive_bytes = io.BytesIO()
+    with zipfile.ZipFile(archive_bytes, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("config/secrets.env", "password = archiveSecret123")
+
+    matches = analyzer.check_sensitive_patterns(
+        archive_bytes.getvalue(),
+        "application/zip",
+        "192.0.2.1",
+        filename="backup.zip",
+        archive_limits={
+            "scan_archives": True,
+            "archive_max_depth": 1,
+            "archive_max_members": 10,
+            "archive_max_total_bytes": 1024,
+            "archive_max_member_bytes": 1024,
+            "archive_max_ratio": 100,
+        },
+    )
+
+    assert any(
+        match["category"] == "password_assignment"
+        and match["archive_member"] == "config/secrets.env"
+        for match in matches
+    )
+
+
+def test_archive_analysis_skips_unsafe_member_paths():
+    archive_bytes = io.BytesIO()
+    with zipfile.ZipFile(archive_bytes, "w") as archive:
+        archive.writestr("../secrets.env", "password = archiveSecret123")
+
+    matches = analyzer.check_sensitive_patterns(
+        archive_bytes.getvalue(),
+        "application/zip",
+        "192.0.2.1",
+        filename="backup.zip",
+        archive_limits={
+            "scan_archives": True,
+            "archive_max_depth": 1,
+            "archive_max_members": 10,
+            "archive_max_total_bytes": 1024,
+            "archive_max_member_bytes": 1024,
+            "archive_max_ratio": 100,
+        },
+    )
+
+    assert not any(match.get("archive_member") for match in matches)

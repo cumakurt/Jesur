@@ -1,6 +1,7 @@
 """Tests for reporting exporters."""
 import json
 import os
+import stat
 import tempfile
 
 from jesur.reporting.exporter import export_to_json, export_to_csv
@@ -18,6 +19,7 @@ def test_export_to_json_roundtrip():
         assert loaded["results"] == data
         assert loaded["scan_info"]["statistics"] == stats
         assert loaded["scan_info"]["duration_seconds"] == 1.0
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
 
 
 def test_export_to_csv_files():
@@ -63,3 +65,23 @@ def test_export_to_csv_escapes_spreadsheet_formulas():
         with open(path, encoding="utf-8") as f:
             content = f.read()
         assert "'=HYPERLINK" in content
+
+
+def test_sensitive_csv_preserves_archive_member_location(tmp_path):
+    path = tmp_path / "sensitive.csv"
+    export_to_csv(
+        [
+            {
+                "ip": "10.0.0.1",
+                "share": "DATA",
+                "path": "backup.zip",
+                "archive_member": "config/secrets.env",
+                "category": "password_assignment",
+            }
+        ],
+        str(path),
+        "sensitive",
+    )
+
+    assert "archive_member" in path.read_text(encoding="utf-8")
+    assert "config/secrets.env" in path.read_text(encoding="utf-8")

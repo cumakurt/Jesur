@@ -22,7 +22,7 @@ Complete installation guide for JESUR - Enhanced SMB Share Scanner
 ### System Requirements
 
 - **Operating System**: Linux, macOS, or Windows (with WSL recommended)
-- **Python**: 3.9 or higher
+- **Python**: 3.10 or higher
 - **RAM**: Minimum 512MB, Recommended 2GB+
 - **Disk Space**: Minimum 100MB for application, additional space for reports
 - **Network**: Access to target SMB shares (ports 445/139)
@@ -91,7 +91,7 @@ docker build -t jesur:latest .
 ```
 
 This will:
-- Download Python 3.9 base image
+- Download the Python 3.11 base image
 - Install system dependencies (libmagic, file)
 - Install Python packages from requirements.txt
 - Set up working directory and environment
@@ -305,7 +305,7 @@ deactivate
 - ✅ No root/admin access needed
 
 **Disadvantages:**
-- ❌ Requires Python 3.9+ installed
+- ❌ Requires Python 3.10+ installed
 - ❌ Need to activate environment each time
 
 ---
@@ -507,7 +507,7 @@ Expected output: Help menu with all available options
 
 ```bash
 # Check Python version
-python3 --version  # Should be 3.9+
+python3 --version  # Should be 3.10+
 
 # Check Docker version
 docker --version  # Should be 20.10+
@@ -795,7 +795,6 @@ docker-compose run --rm jesur 192.168.1.0/24 -u user -p pass
 ## Additional Resources
 
 - **Main Documentation**: See [README.md](README.md)
-- **Turkish Documentation**: See [README.TR.md](README.TR.md)
 - **Configuration Guide**: See [jesur.conf.example](jesur.conf.example)
 - **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md)
 - **Changelog**: See [CHANGELOG.md](CHANGELOG.md)

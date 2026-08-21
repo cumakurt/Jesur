@@ -130,6 +130,7 @@ celerybeat.pid
 # Environments
 .env
 .venv
+.venv.broken.*/
 env/
 venv/
 ENV/
@@ -176,11 +177,14 @@ out_download/
 !jesur/data/templates/
 !jesur/data/templates/*.html
 *.json
+!jesur/data/patterns.json
 *.csv
 geo_ip_cache.json
 jesur.conf
 *.log
 reports/
+*.jesurenc
+.jesur-checkpoint.sqlite3*
 
 # Docker
 .docker/

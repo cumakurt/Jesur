@@ -1,7 +1,8 @@
 import json
 import csv
-import os
 from datetime import datetime
+
+from jesur.utils.files import atomic_text_writer
 
 
 def _duration_seconds(stats):
@@ -36,7 +37,7 @@ def export_to_json(data, stats, output_file):
             'results': data
         }
         
-        with open(output_file, 'w', encoding='utf-8') as f:
+        with atomic_text_writer(output_file) as f:
             json.dump(export_data, f, indent=2, ensure_ascii=False)
         
         return output_file
@@ -55,12 +56,15 @@ def export_to_csv(data, output_file, data_type='files'):
         if not data:
             return None
         
-        with open(output_file, 'w', newline='', encoding='utf-8') as f:
+        with atomic_text_writer(output_file, newline='') as f:
             if data_type == 'files':
                 fieldnames = ['ip', 'share', 'path', 'size', 'file_type', 'severity', 'create_time', 'last_write_time']
                 writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
             else:  # sensitive
-                fieldnames = ['ip', 'share', 'path', 'severity', 'category', 'match', 'file_type', 'downloaded_file']
+                fieldnames = [
+                    'ip', 'share', 'path', 'archive_member', 'severity', 'category',
+                    'match', 'file_type', 'downloaded_file',
+                ]
                 writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
             
             writer.writeheader()
@@ -80,7 +84,7 @@ def export_to_csv(data, output_file, data_type='files'):
 def export_statistics(stats, output_file):
     """Export statistics to a separate JSON file."""
     try:
-        with open(output_file, 'w', encoding='utf-8') as f:
+        with atomic_text_writer(output_file) as f:
             json.dump(stats, f, indent=2, ensure_ascii=False)
         return output_file
     except (IOError, OSError) as e:

@@ -33,6 +33,14 @@ JESUR is a comprehensive Python application designed to scan SMB shares across n
 - **Share Filtering** - Include/exclude specific shares
 - **Geo-location Scanning** - Scan IP ranges by country code
 - **Timeout Protection** - Per-host timeout to prevent hangs
+- **Hard Worker Cancellation** - Timed-out hosts run in disposable processes that are terminated cleanly
+- **Safe Download Policies** - Disable evidence downloads, download findings only, or explicitly confirm full eligible-file downloads
+- **Scan Budgets and Resume** - Bound hosts, duration, bytes read/downloaded, and continue compatible scans from SQLite checkpoints
+- **Evidence Protection** - SHA-256 evidence manifests and optional AES-256-GCM encryption for reports and downloads
+- **Bounded Archive Analysis** - Inspect ZIP/TAR members in memory with depth, member, byte, and expansion-ratio limits
+- **Custom Pattern Validation** - Versioned JSON pattern files can be validated before a scan
+- **SMB Security Posture** - Reports expose protocol, signing, NTLM mode, transport, and an actionable risk rating
+- **Structured Logging** - Optional rotating JSON logs include a unique scan ID
 - **Bounded Scheduling** - Keeps large scans memory-safe by limiting pending host work
 - **Graceful Shutdown** - Safe interruption with Ctrl+C
 
@@ -61,9 +69,83 @@ JESUR is a comprehensive Python application designed to scan SMB shares across n
 > 📖 **For detailed installation instructions**, see [INSTALL.md](INSTALL.md) - Complete guide covering Docker, Python virtual environments, system-wide installation, and troubleshooting.
 
 ### Prerequisites
-- Python 3.9 or higher
+- Python 3.10 or higher
 - Network access to target SMB shares
 - Docker (optional, for containerized deployment)
+
+### Linux one-command launcher
+
+On supported Linux distributions, `run.sh` detects the package manager, installs
+only missing Python/libmagic system requirements, prepares `.venv`, and reuses
+installed Python dependencies until `requirements.txt` changes:
+
+```bash
+./run.sh 192.168.1.0/24 -u username
+```
+
+Use `JESUR_PASSWORD` or `--password-file` instead of putting a password in shell
+history. The application itself is never started as root; `sudo` is used only
+when missing system packages must be installed.
+
+### Safety, continuity, and evidence controls
+
+Use an interactive password prompt and keep credentials out of the process list:
+
+```bash
+./run.sh 192.168.1.0/24 -u analyst --prompt-password
+```
+
+Run a bounded, resumable scan without downloading remote files:
+
+```bash
+./run.sh 192.168.1.0/24 \
+  --no-download \
+  --max-hosts 500 \
+  --max-duration 3600 \
+  --max-total-read-bytes 1073741824 \
+  --resume
+```
+
+Finding downloads are the default. `--download-policy all` requires an
+interactive confirmation or `--yes`; `--download-policy none` and
+`--no-download` prevent evidence downloads. A global download limit can be set
+with `--max-total-download-bytes`.
+
+Encrypt reports and downloaded evidence with an owner-readable passphrase file:
+
+```bash
+./run.sh 192.168.1.10 --encrypt-output \
+  --encryption-passphrase-file /secure/jesur-passphrase
+
+./run.sh --decrypt-file reports/jesur_report.html.jesurenc \
+  --decrypt-destination restored-report.html \
+  --encryption-passphrase-file /secure/jesur-passphrase
+```
+
+Downloaded evidence receives a SHA-256 manifest by default. Disable it only
+with `--no-evidence-manifest`. Archive analysis is opt-in via `--scan-archives`
+and remains bounded by the `--archive-max-*` controls.
+
+Validate a versioned custom detection file before using it:
+
+```bash
+./run.sh --validate-patterns ./my-patterns.json
+./run.sh 192.168.1.0/24 --patterns-file ./my-patterns.json
+```
+
+The JSON root uses `schema_version: 1` and supports `patterns`,
+`false_positives`, and `security_keywords`. Invalid regexes fail validation.
+
+Operational caches and logs are controllable without deleting unrelated data:
+
+```bash
+./run.sh --geo-cache-clear
+./run.sh 192.168.1.0/24 --log-file reports/jesur.log --log-json
+```
+
+CI audits pinned dependencies with `pip-audit`, publishes a CycloneDX SBOM, and
+validates launcher mappings across representative apt, dnf, pacman, zypper, and
+apk distributions.
 
 ### Option 1: Docker Installation (Recommended)
 

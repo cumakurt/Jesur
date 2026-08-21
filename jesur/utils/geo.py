@@ -1,56 +1,107 @@
 import ipaddress
+import os
+import time
 import requests
 from jesur.utils.cache import cache_manager
 
-def get_country_ip_ranges(country_code):
+def get_country_ip_ranges(country_code, cache_ttl_seconds=24 * 60 * 60, force_refresh=False):
     """Get IP ranges for a specific country using RIPEstat API"""
+    country_code = str(country_code or '').strip().upper()
+    if len(country_code) != 2 or not country_code.isascii() or not country_code.isalpha():
+        print(f"[-] Invalid country code: {country_code or '<empty>'}")
+        return []
     
     # Load cache
     geo_cache = cache_manager.load_geo_ip_cache()
     
     # Check cache first
-    if country_code in geo_cache:
-        print(f"[*] Loading {country_code} IP ranges from cache...")
-        networks = []
-        for net_str in geo_cache[country_code]:
-            try:
-                networks.append(ipaddress.IPv4Network(net_str))
-            except ValueError:
+    cached_entry = geo_cache.get(country_code)
+    cached_ranges = None
+    updated_at = 0.0
+    if isinstance(cached_entry, dict):
+        cached_ranges = cached_entry.get('ranges')
+        try:
+            updated_at = float(cached_entry.get('updated_at', 0))
+        except (TypeError, ValueError):
+            updated_at = 0.0
+    elif isinstance(cached_entry, list):
+        cached_ranges = cached_entry
+        try:
+            updated_at = os.path.getmtime(cache_manager.geo_ip_cache_file)
+        except OSError:
+            # Legacy cache entries did not carry a timestamp. If a cache
+            # backend supplies one without a file (for example in-memory),
+            # accept it for this run instead of forcing an avoidable request.
+            updated_at = time.time()
+    cache_is_fresh = (
+        not force_refresh
+        and isinstance(cached_ranges, list)
+        and bool(cached_ranges)
+        and cache_ttl_seconds > 0
+        and time.time() - updated_at <= cache_ttl_seconds
+    )
+    parsed_cached_networks = []
+    if isinstance(cached_ranges, list):
+        for net_str in cached_ranges:
+            if not isinstance(net_str, str):
                 continue
-        return networks
+            try:
+                network = ipaddress.ip_network(net_str, strict=False)
+                if isinstance(network, ipaddress.IPv4Network):
+                    parsed_cached_networks.append(network)
+            except (TypeError, ValueError):
+                continue
+    if cache_is_fresh and parsed_cached_networks:
+        print(f"[*] Loading {country_code} IP ranges from cache...")
+        return parsed_cached_networks
     
     print(f"[*] Fetching IP ranges for {country_code}...")
     networks = []
     
     try:
         # RIPE API endpoint
-        url = f"https://stat.ripe.net/data/country-resource-list/data.json?resource={country_code}"
-        response = requests.get(url, timeout=30)
+        url = "https://stat.ripe.net/data/country-resource-list/data.json"
+        response = requests.get(url, params={'resource': country_code}, timeout=30)
+        response.raise_for_status()
         data = response.json()
         
-        if data['status'] == 'ok':
+        if data.get('status') == 'ok':
             # Get IPv4 ranges
-            cached_networks = []
-            for ip_range in data['data']['resources']['ipv4']:
+            serialized_networks = []
+            ipv4_ranges = data.get('data', {}).get('resources', {}).get('ipv4', [])
+            if not isinstance(ipv4_ranges, list):
+                raise ValueError("RIPEstat response contains an invalid IPv4 resource list")
+            for ip_range in ipv4_ranges:
+                if not isinstance(ip_range, str):
+                    continue
                 try:
                     # Convert to CIDR network
                     if '/' not in ip_range:
                         ip_range = f"{ip_range}/32"
-                    network = ipaddress.IPv4Network(ip_range)
+                    network = ipaddress.IPv4Network(ip_range, strict=False)
                     networks.append(network)
-                    cached_networks.append(str(network))
+                    serialized_networks.append(str(network))
                 except ValueError:
                     continue
             
             # Cache the results
-            geo_cache[country_code] = cached_networks
+            geo_cache[country_code] = {
+                'updated_at': time.time(),
+                'ranges': serialized_networks,
+            }
             cache_manager.save_geo_ip_cache(geo_cache)
             
             print(f"[+] Found {len(networks)} networks for {country_code}")
             return networks
-    except Exception as e:
-        print(f"[-] Error fetching IP ranges: {str(e)}")
+        print(f"[-] RIPEstat returned an unsuccessful response for {country_code}")
+    except requests.RequestException as e:
+        print(f"[-] Error fetching IP ranges: {e}")
+    except (TypeError, ValueError, KeyError) as e:
+        print(f"[-] Invalid RIPEstat response: {e}")
     
+    if parsed_cached_networks:
+        print(f"[!] Using stale cached IP ranges for {country_code} after refresh failure")
+        return parsed_cached_networks
     return networks
 
 def list_country_codes():

@@ -3,6 +3,7 @@ import threading
 import time
 from queue import Empty, Queue
 from threading import Lock
+from typing import Any, Dict, List
 
 class ScanStatus:
     """Tracks scanning progress and status."""
@@ -122,12 +123,12 @@ scan_stats = ScanStats()
 shutdown_flag = threading.Event()
 
 # Thread-safe collections for results
-results_queue = Queue()
-all_files_queue = Queue()
+results_queue: Queue = Queue()
+all_files_queue: Queue = Queue()
 
 # Backward compatibility: Keep lists but use locks for thread safety
-results = []
-all_files = []
+results: List[Dict[str, Any]] = []
+all_files: List[Dict[str, Any]] = []
 results_lock = Lock()
 all_files_lock = Lock()
 
@@ -136,13 +137,23 @@ verbose_mode = False
 quiet_mode = False
 # Base directory for out_download/ and reports/ (set by CLI before scan)
 output_dir = os.path.abspath('.')
+scan_filters: Dict[str, Any] = {}
+scan_budget: Any = None
+pattern_file: Any = None
+scan_id = "unassigned"
+log_json = False
 
 
 def reset_runtime_state() -> None:
     """Clear per-run global state before starting a new scan."""
+    global scan_budget, pattern_file, scan_id, log_json
     shutdown_flag.clear()
     scan_status.reset()
     scan_stats.reset()
+    scan_budget = None
+    pattern_file = None
+    scan_id = "unassigned"
+    log_json = False
     with results_lock:
         results.clear()
     with all_files_lock:

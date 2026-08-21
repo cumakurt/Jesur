@@ -1,5 +1,8 @@
-import socket
+import hashlib
+import hmac
 import ipaddress
+import os
+import socket
 import threading
 from threading import Lock
 from time import sleep
@@ -8,10 +11,6 @@ from typing import Optional, Callable, Any
 from smb.SMBConnection import SMBConnection
 from jesur.core.context import shutdown_flag
 import smb.ntlm
-import hashlib
-import hmac
-import random
-import struct
 
 # Monkey-patch pysmb to support hash authentication
 # pysmb doesn't natively support pass-the-hash, so we patch generateChallengeResponseV2
@@ -45,16 +44,17 @@ def _create_patched_function():
         Otherwise, use original function for normal password authentication.
         """
         # Check if this is a hash format password
-        is_hash, lm_hash_bytes, nt_hash_bytes = _is_hash_format(password)
+        is_hash, _lm_hash_bytes, nt_hash_bytes = _is_hash_format(password)
         
         if is_hash and nt_hash_bytes:
             # This is a hash format - use NT hash directly
             try:
                 client_timestamp = b'\0' * 8
                 if not client_challenge:
-                    client_challenge = bytes([random.getrandbits(8) for i in range(0, 8)])
+                    client_challenge = os.urandom(8)
                 
-                assert len(client_challenge) == 8
+                if len(client_challenge) != 8:
+                    raise ValueError("NTLM client challenge must be exactly 8 bytes")
                 
                 # Calculate response key using NT hash directly (not MD4 of password)
                 # For NTLMv2: response_key = HMAC_MD5(nt_hash, (user.upper() + domain).encode('UTF-16LE'))
@@ -77,8 +77,8 @@ def _create_patched_function():
         # Use closure variable to avoid recursion
         return original_func(password, user, server_challenge, server_info, domain, client_challenge)
 
-    patched_function._jesur_patched = True
-    patched_function._jesur_original = original_func
+    setattr(patched_function, "_jesur_patched", True)
+    setattr(patched_function, "_jesur_original", original_func)
     return patched_function
 
 # Apply monkey-patch once, preserving the original function across reloads.
@@ -237,18 +237,18 @@ class SMBConnectionPool:
                     pass
     
     def _create_connection_key(self, ip, username, password, domain, lm_hash=None, nt_hash=None):
-        """Create a connection key without exposing sensitive data."""
-        # Use hash of password instead of password itself for security
-        if password:
-            password_hash = hashlib.sha256(password.encode()).hexdigest()[:16]
-        else:
-            password_hash = 'none'
-        
-        # For hash auth, use hash values directly (already hashed)
+        """Create a per-thread connection key without exposing auth material."""
         if lm_hash and nt_hash:
-            return f"{ip}:{username}:{domain}:hash:{lm_hash[:8]}:{nt_hash[:8]}"
+            auth_kind = 'hash'
+            auth_material = f"{lm_hash}:{nt_hash}"
         else:
-            return f"{ip}:{username}:{domain}:pass:{password_hash}"
+            auth_kind = 'pass'
+            auth_material = password or ''
+        auth_fingerprint = hashlib.sha256(auth_material.encode()).hexdigest()
+        # SMBConnection is not safe for concurrent callers. A connection is
+        # therefore owned by the scan thread that acquired it.
+        owner = threading.get_ident()
+        return f"{ip}:{username}:{domain}:{auth_kind}:{auth_fingerprint}:{owner}"
     
     def get_connection(
         self,
@@ -283,8 +283,14 @@ class SMBConnectionPool:
         if shutdown_flag.is_set():
             return None
             
-        self.connection_semaphore.acquire()
-        connected = False  # Initialize before try block
+        while not shutdown_flag.is_set():
+            if self.connection_semaphore.acquire(timeout=0.2):
+                break
+        else:
+            return None
+        connected = False
+        pooled = False
+        conn = None
         try:
             if shutdown_flag.is_set():
                 return None
@@ -327,32 +333,18 @@ class SMBConnectionPool:
             if shutdown_flag.is_set():
                 return None
             
-            # Connection attempt with timer
-            timer = threading.Timer(timeout, lambda: None)
-            timer.start()
-            
             from jesur.core.constants import SMB_PORT_DIRECT, SMB_PORT_NETBIOS
-            try:
-                port = SMB_PORT_DIRECT if is_direct_tcp else SMB_PORT_NETBIOS
-                if conn.connect(ip, port, timeout=timeout):
-                    connected = True
-            finally:
-                timer.cancel()
+            port = SMB_PORT_DIRECT if is_direct_tcp else SMB_PORT_NETBIOS
+            if conn.connect(ip, port, timeout=timeout):
+                connected = True
             
             if shutdown_flag.is_set():
-                try:
-                    conn.close()
-                except (ConnectionError, OSError):
-                    # Expected - connection may already be closed
-                    pass
-                except Exception as e:
-                    from jesur.utils.logger import log_debug
-                    log_debug(f"Error closing connection on shutdown: {e}")
                 return None
                 
             if connected:
                 with self.lock:
                     self.connections[key] = conn
+                    pooled = True
                 return conn
             
         except (ConnectionError, TimeoutError, OSError) as e:
@@ -376,7 +368,16 @@ class SMBConnectionPool:
             else:
                 log_error(f"Unexpected connection error for {ip}: {_compact_exception_message(e)}")
         finally:
-            if not connected:
+            if not pooled:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception as close_error:
+                        from jesur.utils.logger import log_debug
+                        log_debug(
+                            f"Failed to close unsuccessful connection to {ip}: "
+                            f"{_compact_exception_message(close_error)}"
+                        )
                 self.connection_semaphore.release()
         
         return None
@@ -430,8 +431,9 @@ class SMBConnectionPool:
             # Fallback: try to find connection by partial key match
             key = None
             with self.lock:
+                owner_suffix = f":{threading.get_ident()}"
                 for k in list(self.connections.keys()):
-                    if k.startswith(f"{ip}:{username}:{domain}:"):
+                    if k.startswith(f"{ip}:{username}:{domain}:") and k.endswith(owner_suffix):
                         key = k
                         break
         

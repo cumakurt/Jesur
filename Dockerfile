@@ -1,5 +1,5 @@
 # JESUR - Enhanced SMB Share Scanner Docker Image
-FROM python:3.9-slim
+FROM python:3.11-slim
 
 # Set metadata
 LABEL maintainer="cumakurt"
@@ -10,10 +10,8 @@ LABEL version="2.1.0"
 WORKDIR /app
 
 # Install system dependencies
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     libmagic1 \
-    libmagic-dev \
-    file \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy requirements first for better caching
@@ -35,4 +33,3 @@ ENV PYTHONPATH=/app
 # Default command
 ENTRYPOINT ["python3", "Jesur.py"]
 CMD ["--help"]
-

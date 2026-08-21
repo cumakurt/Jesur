@@ -255,6 +255,7 @@
     .severity-critical { background: #fff1f0; color: var(--red); }
     .severity-high { background: #fff7e6; color: var(--amber); }
     .severity-medium { background: #eef4ff; color: #174ea6; }
+    .severity-informational { background: #f1f3f4; color: var(--muted); }
     .empty {
       margin: 0;
       padding: 18px;
@@ -329,11 +330,12 @@
         {% endif %}
         <div>
           <h1>JESUR Scan Report</h1>
-          <p>{{ timestamp }} | {{ username }}@{{ domain }} | {{ network }}</p>
+          <p>{{ timestamp }} | {{ username }}@{{ domain }} | {{ network }} | Scan ID: {{ stats.get("scan_id", "unassigned") }}</p>
         </div>
       </div>
       <nav class="nav" aria-label="Report sections">
         <a href="#summary">Summary</a>
+        <a href="#smb-security">SMB security</a>
         <a href="#files">Accessed files</a>
         <a href="#sensitive">Sensitive content</a>
       </nav>
@@ -348,6 +350,44 @@
       <div class="metric"><span>Files scanned</span><strong>{{ chart_data.totals.files }}</strong><em>{{ stats_display.bytes_read_human }} read</em></div>
       <div class="metric"><span>Sensitive findings</span><strong>{{ chart_data.totals.sensitive }}</strong><em>{{ stats.get("sensitive_files_found", 0) }} files</em></div>
       <div class="metric"><span>Downloaded</span><strong>{{ stats.get("files_downloaded", 0) }}</strong><em>evidence files</em></div>
+    </section>
+    {% if stats.get("budgets", {}).get("stopped_by_budget") %}
+    <p class="empty">This scan stopped at a configured resource budget. Resume it with a compatible checkpoint to continue.</p>
+    {% endif %}
+
+    <section id="smb-security" class="section">
+      <div class="section-header">
+        <div>
+          <h2>SMB security posture</h2>
+          <p>Negotiated protocol and signing properties exposed by the SMB client.</p>
+        </div>
+      </div>
+      <div class="panel">
+        {% if stats.get("smb_security") %}
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Host</th><th>Protocol</th><th>Transport</th><th>NTLM</th><th>Signing supported</th><th>Signing active</th><th>Signing required</th><th>Encryption</th><th>Risk</th></tr></thead>
+            <tbody>
+            {% for security in stats.get("smb_security", []) %}
+              <tr>
+                <td>{{ security.get("ip", "") }}:{{ security.get("port", "") }}</td>
+                <td>{{ security.get("protocol", "unknown") }}</td>
+                <td>{{ security.get("transport", "unknown") }}</td>
+                <td>{{ security.get("ntlm_version", "unknown") }}</td>
+                <td>{{ security.get("signing_supported", false) }}</td>
+                <td>{{ security.get("signing_active", false) }}</td>
+                <td>{{ security.get("signing_required", false) }}</td>
+                <td>{{ security.get("encryption", "unknown") }}</td>
+                <td><span class="badge severity-{{ security.get("risk", "informational")|lower }}">{{ security.get("risk", "informational") }}</span></td>
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% else %}
+        <p class="empty">No SMB negotiation metadata was recorded.</p>
+        {% endif %}
+      </div>
     </section>
 
     <section class="section">
@@ -486,7 +526,7 @@
                   <tr class="sensitive-row" data-category="{{ result.get("category", "") }}">
                     <td>{{ ip }}</td>
                     <td>{{ share }}</td>
-                    <td><code>{{ result.get("path", "") }}</code></td>
+                    <td><code>{{ result.get("path", "") }}{% if result.get("archive_member") %}!{{ result.get("archive_member") }}{% endif %}</code></td>
                     <td><span class="badge severity-{{ result.get("severity", "Medium")|lower }}">{{ result.get("severity", "Medium") }}</span></td>
                     <td><span class="badge red">{{ result.get("category", "") }}</span></td>
                     <td><code>{{ result.get("match", "") }}</code></td>

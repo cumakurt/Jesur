@@ -15,6 +15,7 @@ venv/
 env/
 ENV/
 .venv
+.venv.broken.*/
 
 # IDE files
 .vscode/
@@ -26,10 +27,14 @@ ENV/
 # Output files
 out_download/
 *.html
+!jesur/data/templates/*.html
 *.json
+!jesur/data/patterns.json
 *.csv
 *.log
 geo_ip_cache.json
+*.jesurenc
+.jesur-checkpoint.sqlite3*
 
 # Config files (user should mount their own)
 jesur.conf
@@ -40,8 +45,14 @@ site/
 
 # Test files
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
 htmlcov/
+reports/
+build/
+dist/
+*.egg-info/
 
 # OS files
 .DS_Store
@@ -51,4 +62,3 @@ Thumbs.db
 Dockerfile
 .dockerignore
 docker-compose.yml
-
