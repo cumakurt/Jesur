@@ -95,6 +95,23 @@ def test_load_config_allows_missing_optional_sections(tmp_path: Path):
 
     assert loaded["quiet"] is True
     assert loaded["threads"] is None
+    assert loaded["per_host_workers"] == 4
+
+
+def test_load_config_supports_per_host_workers(tmp_path: Path):
+    cfg = tmp_path / "jesur.conf"
+    cfg.write_text("[scan]\nper_host_workers=7\n", encoding="utf-8")
+
+    loaded = load_config(str(cfg))
+    validate_config(loaded)
+
+    assert loaded["per_host_workers"] == 7
+
+
+@pytest.mark.parametrize("value", [0, 17, "4"])
+def test_validate_config_rejects_invalid_per_host_workers(value):
+    with pytest.raises(ValueError, match="per_host_workers"):
+        validate_config({"per_host_workers": value})
 
 
 def test_load_config_preserves_percent_in_credentials(tmp_path: Path):

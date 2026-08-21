@@ -4,6 +4,7 @@
 # network = 192.168.1.0/24
 # file = targets.txt
 # threads = 20
+# per_host_workers = 4
 # host_timeout = 900
 # max_hosts = 0
 # max_duration = 0

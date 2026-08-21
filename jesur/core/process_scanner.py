@@ -97,7 +97,7 @@ def _scan_process_entry(pipe: Connection, ip: str, kwargs: Dict[str, Any]) -> No
             "security": data.get("security", {}),
             "error": data.get("error"),
             "auth_failed": bool(data.get("auth_failed")),
-            "partial": bool(context.worker_should_stop()),
+            "partial": bool(data.get("partial") or context.worker_should_stop()),
         }
         context.update_partial_snapshot(
             stats=payload["stats"],
@@ -158,7 +158,7 @@ def _apply_payload(result: Dict[str, Any], payload: Dict[str, Any], *, timed_out
             "results": payload.get("results", []) or [],
             "files": payload.get("files", []) or [],
             "security": payload.get("security", {}) or {},
-            "error": payload.get("error") if auth_failed else result.get("error"),
+            "error": payload.get("error") or result.get("error"),
             "auth_failed": auth_failed,
             "partial": bool(payload.get("partial") or timed_out),
             "timed_out": timed_out,

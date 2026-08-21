@@ -13,6 +13,7 @@
 - Explicit evidence download policies, SHA-256 manifests, and authenticated report/evidence encryption.
 - Versioned custom pattern validation and bounded in-memory ZIP/TAR analysis.
 - SMB protocol/signing/NTLM posture reporting, Geo-IP cache lifecycle controls, and structured rotating logs with scan IDs.
+- Configurable per-host subtree concurrency using independent SMB sessions.
 - CI dependency auditing, CycloneDX SBOM generation, and cross-distribution launcher mapping tests.
 
 ### Changed
@@ -50,6 +51,12 @@
 - Replaced pysmb NTLMv2 response generation with an HMAC-MD5 implementation that always supplies `digestmod`, fixing `TypeError: Missing required argument 'digestmod'` on Python 3.13.
 - Preserved findings collected before a per-host timeout so HTML/JSON/CSV reports are still written from partial results.
 - Raised the default `--host-timeout` to 900 seconds for large shares.
+- Retried failed content chunks from the same offset and discarded incomplete
+  reads instead of analyzing transport-truncated bytes.
+- Preserved aggregate partial snapshots while per-host subtree workers run, so
+  one worker cannot replace the recoverable state of its siblings.
+- Marked scans partial when directory or content operations remain incomplete
+  after retries instead of silently reporting full coverage.
 
 ### Security
 - Improved SMB download path validation while allowing normal filenames with spaces and punctuation.

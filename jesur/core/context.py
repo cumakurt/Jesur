@@ -66,6 +66,8 @@ class ScanStats:
         self.sensitive_content_found = 0
         self.bytes_read = 0
         self.files_downloaded = 0
+        self.content_read_failures = 0
+        self.directory_errors = 0
         self.start_time = None
         self.end_time = None
         
@@ -90,6 +92,8 @@ class ScanStats:
                 'sensitive_content_found': self.sensitive_content_found,
                 'bytes_read': self.bytes_read,
                 'files_downloaded': self.files_downloaded,
+                'content_read_failures': self.content_read_failures,
+                'directory_errors': self.directory_errors,
                 'start_time': self.start_time,
                 'end_time': self.end_time
             }
@@ -114,6 +118,8 @@ class ScanStats:
             self.sensitive_content_found = 0
             self.bytes_read = 0
             self.files_downloaded = 0
+            self.content_read_failures = 0
+            self.directory_errors = 0
             self.start_time = None
             self.end_time = None
 

@@ -125,6 +125,10 @@ def load_config(config_path: str) -> Dict[str, Any]:
     conf['share'] = optional(scan.get('share'))
     conf['list_shares'] = str_to_bool(scan.get('list_shares', False))
     conf['threads'] = safe_getint(scan, 'threads', fallback=None)
+    from jesur.core.constants import DEFAULT_PER_HOST_WORKERS
+    conf['per_host_workers'] = safe_getint(
+        scan, 'per_host_workers', fallback=DEFAULT_PER_HOST_WORKERS
+    )
     from jesur.core.constants import RATE_LIMIT_UNLIMITED
     conf['rate_limit'] = safe_getint(scan, 'rate_limit', fallback=RATE_LIMIT_UNLIMITED)
     from jesur.core.constants import TIMEOUT_HOST_DEFAULT
@@ -198,7 +202,7 @@ def validate_config(config: Dict[str, Any]) -> bool:
     Raises:
         ValueError: If configuration contains invalid values
     """
-    from jesur.core.constants import MAX_THREADS
+    from jesur.core.constants import MAX_THREADS, MAX_PER_HOST_WORKERS
     
     errors = []
     
@@ -207,6 +211,18 @@ def validate_config(config: Dict[str, Any]) -> bool:
         threads = config['threads']
         if not isinstance(threads, int) or threads < 1 or threads > MAX_THREADS:
             errors.append(f"threads must be an integer between 1 and {MAX_THREADS}, got: {threads}")
+
+    if config.get('per_host_workers') is not None:
+        per_host_workers = config['per_host_workers']
+        if (
+            not isinstance(per_host_workers, int)
+            or per_host_workers < 1
+            or per_host_workers > MAX_PER_HOST_WORKERS
+        ):
+            errors.append(
+                "per_host_workers must be an integer between 1 and "
+                f"{MAX_PER_HOST_WORKERS}, got: {per_host_workers}"
+            )
     
     # Validate rate_limit
     if config.get('rate_limit') is not None:
@@ -464,6 +480,15 @@ def print_statistics(stats_dict: Dict[str, Any]) -> None:
     print(f"    {Colors.DIM}└─ Writable:{Colors.RESET} {Colors.WHITE}{stats_dict.get('writable_shares', 0)}{Colors.RESET}")
     print(f"  {Colors.CYAN}Files Scanned:{Colors.RESET} {Colors.WHITE}{stats_dict.get('files_scanned', 0)}{Colors.RESET}")
     print(f"  {Colors.CYAN}Data Read:{Colors.RESET} {Colors.WHITE}{format_bytes(stats_dict.get('bytes_read', 0))}{Colors.RESET}")
+    incomplete_operations = (
+        stats_dict.get('content_read_failures', 0)
+        + stats_dict.get('directory_errors', 0)
+    )
+    if incomplete_operations:
+        print(
+            f"  {Colors.YELLOW}Incomplete SMB Operations:{Colors.RESET} "
+            f"{Colors.WHITE}{incomplete_operations}{Colors.RESET}"
+        )
     print(f"  {Colors.CYAN}Sensitive Findings:{Colors.RESET}")
     print(f"    {Colors.DIM}├─ Files:{Colors.RESET} {Colors.RED}{stats_dict.get('sensitive_files_found', 0)}{Colors.RESET}")
     print(f"    {Colors.DIM}├─ Content Matches:{Colors.RESET} {Colors.RED}{stats_dict.get('sensitive_content_found', 0)}{Colors.RESET}")
@@ -570,6 +595,13 @@ Examples:
     scan_group.add_argument('--share', help='Scan only specified share')
     scan_group.add_argument('--list-shares', help='Only list shares, do not scan contents', action='store_true')
     scan_group.add_argument('--threads', help='Number of parallel connections (default: auto)', type=int)
+    from jesur.core.constants import DEFAULT_PER_HOST_WORKERS
+    scan_group.add_argument(
+        '--per-host-workers',
+        type=int,
+        default=DEFAULT_PER_HOST_WORKERS,
+        help='Independent SMB sessions per host for concurrent subtree scanning (default: 4)',
+    )
     scan_group.add_argument('--rate-limit', help='Max IPs to scan per second (0=unlimited)', type=int, default=0)
     scan_group.add_argument('--max-hosts', help='Maximum hosts to submit in this run (0=unlimited)', type=int, default=0)
     scan_group.add_argument('--max-duration', help='Maximum total scan duration in seconds (0=unlimited)', type=int, default=0)
@@ -971,6 +1003,10 @@ Examples:
         print_section("Scan Configuration")
         print(f"  {Colors.CYAN}Target Hosts:{Colors.RESET} {Colors.WHITE}{total_hosts}{Colors.RESET}")
         print(f"  {Colors.CYAN}Threads:{Colors.RESET} {Colors.WHITE}{max_workers}{Colors.RESET}")
+        print(
+            f"  {Colors.CYAN}Per-host Workers:{Colors.RESET} "
+            f"{Colors.WHITE}{args.per_host_workers}{Colors.RESET}"
+        )
         print(f"  {Colors.CYAN}Auth:{Colors.RESET} {Colors.WHITE}{args.username}@{args.domain}{Colors.RESET}")
         if args.rate_limit:
             print(f"  {Colors.CYAN}Rate Limit:{Colors.RESET} {Colors.WHITE}{args.rate_limit} IPs/sec{Colors.RESET}")
@@ -1098,7 +1134,8 @@ Examples:
                     password=args.password,
                     domain=args.domain,
                     lm_hash=lm_hash,
-                    nt_hash=nt_hash
+                    nt_hash=nt_hash,
+                    per_host_workers=args.per_host_workers,
                 )
                 future_to_ip[future] = ip
                 submitted_hosts += 1
@@ -1140,14 +1177,25 @@ Examples:
                                 sensitive_files_found=stats.get('sensitive_files_found', 0),
                                 sensitive_content_found=stats.get('sensitive_content_found', 0),
                                 bytes_read=stats.get('bytes_read', 0),
-                                files_downloaded=stats.get('files_downloaded', 0)
+                                files_downloaded=stats.get('files_downloaded', 0),
+                                content_read_failures=stats.get('content_read_failures', 0),
+                                directory_errors=stats.get('directory_errors', 0),
                             )
                         if scan_result.get('timed_out') or scan_result.get('partial'):
+                            if scan_result.get('timed_out'):
+                                reason = (
+                                    "host timeout reached; increase --host-timeout "
+                                    "for a complete scan"
+                                )
+                            else:
+                                reason = (
+                                    scan_result.get('error')
+                                    or "SMB operations remained incomplete"
+                                )
                             quiet_print(
-                                f"\n{Colors.YELLOW}[!] {ip}: host timeout reached; "
+                                f"\n{Colors.YELLOW}[!] {ip}: {reason}; "
                                 f"preserving {len(scan_result.get('results') or [])} finding(s) "
-                                f"and {len(scan_result.get('files') or [])} file(s). "
-                                f"Increase --host-timeout for a complete scan.{Colors.RESET}"
+                                f"and {len(scan_result.get('files') or [])} file(s).{Colors.RESET}"
                             )
                             # Treat truncated hosts as incomplete so resume can continue them.
                             failed_hosts += 1

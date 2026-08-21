@@ -2,6 +2,7 @@
 
 import os
 import stat
+import threading
 
 from jesur.core import connection, context, scanner
 from jesur.core.budget import ScanBudget
@@ -129,6 +130,277 @@ def test_global_read_budget_caps_remote_bytes():
 
     assert content == b"xxxxx"
     assert conn.requested == [4, 1]
+
+
+def test_content_read_retries_same_offset_without_duplicate_bytes(monkeypatch):
+    class TransientConnection:
+        calls = []
+
+        def retrieveFileFromOffset(self, share, path, output, offset, length, **kwargs):
+            self.calls.append((offset, length))
+            if len(self.calls) == 2:
+                output.write(b"discard-me")
+                raise TimeoutError("temporary timeout")
+            output.write(b"abcdefgh"[offset:offset + length])
+
+    monkeypatch.setattr(scanner.time, "sleep", lambda _seconds: None)
+    context.shutdown_flag.clear()
+    context.scan_filters = {"max_read_bytes": 8}
+    context.scan_budget = None
+    conn = TransientConnection()
+
+    content = scanner.read_file_content(
+        conn, "DATA", "file.txt", chunk_size=4, file_size=8
+    )
+
+    assert content == b"abcdefgh"
+    assert conn.calls == [(0, 4), (4, 4), (4, 4)]
+
+
+def test_content_read_discards_partial_data_after_persistent_failure(monkeypatch):
+    class FailingConnection:
+        calls = []
+
+        def retrieveFileFromOffset(self, share, path, output, offset, length, **kwargs):
+            self.calls.append((offset, length))
+            if offset == 0:
+                output.write(b"abcd")
+                return
+            output.write(b"partial-attempt")
+            raise ConnectionError("link dropped")
+
+    monkeypatch.setattr(scanner.time, "sleep", lambda _seconds: None)
+    context.shutdown_flag.clear()
+    context.scan_filters = {"max_read_bytes": 8}
+    context.scan_budget = None
+    conn = FailingConnection()
+
+    content = scanner.read_file_content(
+        conn, "DATA", "file.txt", chunk_size=4, file_size=8
+    )
+
+    assert content is None
+    assert conn.calls == [(0, 4), (4, 4), (4, 4), (4, 4)]
+
+
+def test_scan_share_records_incomplete_content_read(monkeypatch):
+    class Entry:
+        filename = "notes.txt"
+        isDirectory = False
+        file_size = 8
+        create_time = None
+        last_write_time = None
+
+    class ListingConnection:
+        def listPath(self, *args, **kwargs):
+            return [Entry()]
+
+    monkeypatch.setattr(scanner, "read_file_content", lambda *args, **kwargs: None)
+    monkeypatch.setattr(scanner, "update_partial_snapshot", lambda **kwargs: None)
+    context.shutdown_flag.clear()
+    context.worker_deadline = None
+    context.scan_budget = None
+    context.scan_filters = {
+        "download_policy": "none",
+        "max_size": 1024,
+        "max_read_bytes": 1024,
+    }
+    stats = scanner._empty_file_scan_stats()
+
+    scanner.scan_share(
+        ListingConnection(), "DATA", "/", "192.0.2.51", stats, [], []
+    )
+
+    assert stats["content_read_failures"] == 1
+
+
+def test_content_read_continues_after_short_chunk_when_size_is_known():
+    class ShortReadConnection:
+        calls = []
+
+        def retrieveFileFromOffset(self, share, path, output, offset, length, **kwargs):
+            self.calls.append((offset, length))
+            data = b"abcdefgh"
+            returned_length = min(2, length)
+            output.write(data[offset:offset + returned_length])
+
+    context.shutdown_flag.clear()
+    context.scan_filters = {"max_read_bytes": 8}
+    context.scan_budget = None
+    conn = ShortReadConnection()
+
+    content = scanner.read_file_content(
+        conn, "DATA", "file.txt", chunk_size=4, file_size=8
+    )
+
+    assert content == b"abcdefgh"
+    assert conn.calls == [(0, 4), (2, 4), (4, 4), (6, 2)]
+
+
+def test_parallel_share_scan_assigns_every_subtree_once(monkeypatch):
+    class DirectoryEntry:
+        def __init__(self, name):
+            self.filename = name
+            self.isDirectory = True
+
+    class CoordinatorConnection:
+        tree = {
+            "": ["A", "B"],
+            "A": ["A1", "A2"],
+            "B": ["B1", "B2"],
+            "A/A1": [],
+            "A/A2": [],
+            "B/B1": [],
+            "B/B2": [],
+        }
+
+        def listPath(self, share, path, **kwargs):
+            return [DirectoryEntry(name) for name in self.tree[path]]
+
+    class FakePool:
+        def __init__(self):
+            self.get_threads = []
+            self.release_threads = []
+
+        def get_connection(self, *args, **kwargs):
+            self.get_threads.append(threading.get_ident())
+            return object()
+
+        def release_connection(self, *args, **kwargs):
+            self.release_threads.append(threading.get_ident())
+
+    calls = []
+    calls_lock = threading.Lock()
+
+    def fake_scan_share(
+        conn,
+        share,
+        path,
+        ip,
+        stats,
+        results,
+        files,
+        *args,
+        _max_depth=None,
+        _directory_callback=None,
+        **kwargs,
+    ):
+        with calls_lock:
+            calls.append((path, _max_depth, threading.get_ident()))
+        stats["files_scanned"] += 1
+        files.append({"path": path})
+        for child in CoordinatorConnection.tree[path.replace("/", "", 1) if path == "/" else path]:
+            child_path = child if path == "/" else f"{path}/{child}"
+            if _directory_callback is not None:
+                _directory_callback(child_path, child_path.count("/") + 1)
+
+    fake_pool = FakePool()
+    monkeypatch.setattr(scanner, "connection_pool", fake_pool)
+    monkeypatch.setattr(scanner, "scan_share", fake_scan_share)
+    monkeypatch.setattr(scanner, "update_partial_snapshot", lambda **kwargs: None)
+    context.shutdown_flag.clear()
+    context.worker_deadline = None
+    stats = scanner._empty_file_scan_stats()
+    results = []
+    files = []
+
+    scanner.scan_share_parallel(
+        CoordinatorConnection(),
+        "DATA",
+        "192.0.2.50",
+        stats,
+        results,
+        files,
+        username="analyst",
+        password="secret",
+        domain="WORKGROUP",
+        is_direct_tcp=True,
+        per_host_workers=2,
+    )
+
+    expected_paths = {"/", "A", "B", "A/A1", "A/A2", "B/B1", "B/B2"}
+    assert {path for path, _depth, _thread in calls} == expected_paths
+    assert len(calls) == len(expected_paths)
+    assert stats["files_scanned"] == len(expected_paths)
+    assert {item["path"] for item in files} == expected_paths
+    assert len(fake_pool.get_threads) == 1
+    assert sorted(fake_pool.get_threads) == sorted(fake_pool.release_threads)
+
+
+def test_parallel_and_serial_share_scans_cover_the_same_files(monkeypatch):
+    class Entry:
+        def __init__(self, name, is_directory):
+            self.filename = name
+            self.isDirectory = is_directory
+            self.file_size = 1
+            self.create_time = None
+            self.last_write_time = None
+
+    class TreeConnection:
+        tree = {
+            "": [("root.zzz", False), ("A", True), ("B", True)],
+            "A": [("a.zzz", False), ("A1", True)],
+            "A/A1": [("a1.zzz", False)],
+            "B": [("b.zzz", False), ("B1", True)],
+            "B/B1": [("b1.zzz", False)],
+        }
+
+        def listPath(self, share, path, **kwargs):
+            return [Entry(*item) for item in self.tree[path]]
+
+    class TreePool:
+        def get_connection(self, *args, **kwargs):
+            return TreeConnection()
+
+        def release_connection(self, *args, **kwargs):
+            return None
+
+    context.shutdown_flag.clear()
+    context.worker_deadline = None
+    context.scan_budget = None
+    context.scan_filters = {
+        "download_policy": "none",
+        "max_size": 1024,
+        "max_read_bytes": 0,
+    }
+    monkeypatch.setattr(scanner, "connection_pool", TreePool())
+    monkeypatch.setattr(scanner, "update_partial_snapshot", lambda **kwargs: None)
+
+    serial_stats = scanner._empty_file_scan_stats()
+    serial_results = []
+    serial_files = []
+    scanner.scan_share(
+        TreeConnection(),
+        "DATA",
+        "/",
+        "192.0.2.60",
+        serial_stats,
+        serial_results,
+        serial_files,
+    )
+
+    parallel_stats = scanner._empty_file_scan_stats()
+    parallel_results = []
+    parallel_files = []
+    scanner.scan_share_parallel(
+        TreeConnection(),
+        "DATA",
+        "192.0.2.60",
+        parallel_stats,
+        parallel_results,
+        parallel_files,
+        username="analyst",
+        password="secret",
+        domain="WORKGROUP",
+        is_direct_tcp=True,
+        per_host_workers=3,
+    )
+
+    assert {item["path"] for item in parallel_files} == {
+        item["path"] for item in serial_files
+    }
+    assert parallel_stats == serial_stats
+    assert parallel_results == serial_results
 
 
 def test_global_download_budget_is_all_or_nothing(tmp_path):

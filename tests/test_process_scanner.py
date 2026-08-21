@@ -165,3 +165,33 @@ def test_authentication_failure_payload_is_not_marked_successful():
     assert result["success"] is False
     assert result["auth_failed"] is True
     assert result["error"] == "Failed to authenticate as analyst@WORKGROUP"
+
+
+def test_partial_operation_error_is_preserved_for_successful_authentication():
+    result = _apply_payload(
+        {
+            "success": False,
+            "results": [],
+            "files": [],
+            "stats": {},
+            "security": {},
+            "error": None,
+            "auth_failed": False,
+            "partial": False,
+            "timed_out": False,
+        },
+        {
+            "stats": {"content_read_failures": 1},
+            "results": [],
+            "files": [{"path": "notes.txt"}],
+            "security": {},
+            "error": "Scan incomplete after retries",
+            "auth_failed": False,
+            "partial": True,
+        },
+        timed_out=False,
+    )
+
+    assert result["success"] is True
+    assert result["partial"] is True
+    assert result["error"] == "Scan incomplete after retries"

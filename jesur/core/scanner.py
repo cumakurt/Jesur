@@ -3,11 +3,14 @@ import tempfile
 import re
 import hashlib
 import secrets
+import threading
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import time
 from io import BytesIO
-from typing import Optional, Dict, List, Any, Set, Tuple
+from queue import Queue
+from typing import Optional, Dict, List, Any, Set, Tuple, Callable
 
 from jesur.core import context
 from jesur.core.context import scan_status, shutdown_flag, worker_should_stop, update_partial_snapshot
@@ -589,7 +592,8 @@ def read_file_content(
     share: str,
     file_path: str,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
-    timeout: int = TIMEOUT_SETTINGS['file_read']
+    timeout: int = TIMEOUT_SETTINGS['file_read'],
+    file_size: Optional[int] = None,
 ) -> Optional[bytes]:
     """
     Read file content from SMB share with chunking and improved timeout management.
@@ -600,6 +604,7 @@ def read_file_content(
         file_path: Path to file on share
         chunk_size: Size of each chunk to read in bytes
         timeout: Timeout per operation in seconds
+        file_size: Optional metadata size used to detect premature EOF
         
     Returns:
         File content as bytes, or None if read failed
@@ -610,6 +615,9 @@ def read_file_content(
     from jesur.core import context
     filters = getattr(context, 'scan_filters', {})
     max_read_bytes = filters.get('max_read_bytes', DEFAULT_MAX_READ_BYTES)
+    target_bytes = max_read_bytes
+    if file_size is not None and file_size >= 0:
+        target_bytes = min(max_read_bytes, file_size)
     per_file_timeout = max(timeout, MIN_FILE_TIMEOUT)
     
     normalized_path = file_path.replace('\\', '/')
@@ -621,7 +629,9 @@ def read_file_content(
     start_time = time.monotonic()
     
     try:
-        while offset < max_read_bytes:
+        from jesur.core.constants import RETRY_BASE_DELAY, RETRY_MAX_ATTEMPTS
+
+        while offset < target_bytes:
             if shutdown_flag.is_set():
                 return None
             
@@ -634,7 +644,7 @@ def read_file_content(
             # Check per-chunk timeout (prevent hanging on slow reads)
             chunk_timeout = min(timeout, TIMEOUT_CHUNK_MAX)
             
-            remaining = max_read_bytes - offset
+            remaining = target_bytes - offset
             read_len = min(chunk_size, remaining)
             budget = getattr(context, 'scan_budget', None)
             reserved_read = read_len
@@ -645,42 +655,78 @@ def read_file_content(
                     break
                 read_len = reserved_read
             
-            try:
-                # retrieveFileFromOffset writes into file-like object starting at given offset length
-                temp_chunk = BytesIO()
-                conn.retrieveFileFromOffset(share, normalized_path, temp_chunk, offset, read_len, timeout=chunk_timeout)
-                temp_chunk.seek(0)
-                chunk = temp_chunk.read()
-                if budget is not None and len(chunk) < reserved_read:
-                    budget.release('bytes_read', reserved_read - len(chunk))
-                
-                if not chunk:
+            chunk = None
+            last_error: Optional[BaseException] = None
+            for attempt in range(RETRY_MAX_ATTEMPTS):
+                if shutdown_flag.is_set():
+                    if budget is not None:
+                        budget.release('bytes_read', reserved_read)
+                    return None
+                if time.monotonic() - start_time > per_file_timeout:
                     break
-                
-                buf.write(chunk)
-                offset += len(chunk)
-                # If chunk is smaller than requested, we've reached EOF
-                if len(chunk) < read_len:
+                try:
+                    # A fresh buffer prevents bytes written by a failed attempt
+                    # from being confused with a successful retry.
+                    temp_chunk = BytesIO()
+                    conn.retrieveFileFromOffset(
+                        share,
+                        normalized_path,
+                        temp_chunk,
+                        offset,
+                        read_len,
+                        timeout=chunk_timeout,
+                    )
+                    chunk = temp_chunk.getvalue()
+                    last_error = None
                     break
-                    
-            except (ConnectionError, TimeoutError, OSError) as e:
-                if budget is not None:
-                    budget.release('bytes_read', reserved_read)
-                # Network errors - check if we got any data
-                if offset > 0:
-                    from jesur.utils.logger import log_debug
-                    log_debug(f"Network error during read, returning partial content: {e}")
-                    return buf.getvalue()
-                return None
-            except Exception as e:
+                except Exception as exc:
+                    last_error = exc
+                    if not _is_access_or_transport_error(exc):
+                        break
+                    if attempt < RETRY_MAX_ATTEMPTS - 1:
+                        delay = RETRY_BASE_DELAY * (2 ** attempt)
+                        remaining_timeout = per_file_timeout - (
+                            time.monotonic() - start_time
+                        )
+                        if remaining_timeout <= 0:
+                            break
+                        time.sleep(min(delay, remaining_timeout))
+
+            if chunk is None:
                 if budget is not None:
                     budget.release('bytes_read', reserved_read)
                 from jesur.utils.logger import log_debug
-                log_debug(f"Unexpected error reading file chunk: {e}")
-                if offset > 0:
-                    return buf.getvalue()
+                detail = compact_exception_message(last_error) if last_error else "timeout"
+                log_debug(
+                    f"Incomplete content read discarded at offset {offset} "
+                    f"for {file_path}: {detail}"
+                )
                 return None
+
+            if budget is not None and len(chunk) < reserved_read:
+                budget.release('bytes_read', reserved_read - len(chunk))
+
+            if not chunk:
+                # Without metadata, a zero-byte response is the only available
+                # EOF signal. With metadata, it is an incomplete read.
+                if file_size is None:
+                    break
+                from jesur.utils.logger import log_debug
+                log_debug(
+                    f"Premature EOF discarded at offset {offset} for {file_path} "
+                    f"(expected {target_bytes} bytes)"
+                )
+                return None
+
+            buf.write(chunk)
+            offset += len(chunk)
+            # A short read is a valid EOF only when size metadata is absent.
+            # When size is known, continue exactly from the returned offset.
+            if len(chunk) < read_len and file_size is None:
+                break
         
+        if file_size is not None and offset < target_bytes:
+            return None
         return buf.getvalue()
     except (ConnectionError, TimeoutError, OSError) as e:
         from jesur.utils.logger import log_debug
@@ -925,7 +971,9 @@ def download_file_with_fallback(
     
     # Strategy 6: Try reading content and saving
     try:
-        file_content = read_file_content(conn, share, file_path)
+        file_content = read_file_content(
+            conn, share, file_path, file_size=file_size
+        )
         if (
             file_content is not None
             and file_size is not None
@@ -1008,6 +1056,9 @@ def scan_share(
     timeout: int = TIMEOUT_SETTINGS['operation'],
     _visited_paths: Optional[Set[str]] = None,
     _depth: int = 0,
+    _max_depth: Optional[int] = None,
+    _progress_callback: Optional[Callable[..., None]] = None,
+    _directory_callback: Optional[Callable[[str, int], None]] = None,
 ) -> None:
     """
     Recursively scan SMB share for files and sensitive content.
@@ -1173,9 +1224,24 @@ def scan_share(
             content = None
             if not skip_content_read:
                 scan_status.update(share=share_name, action="Reading file", path=display_file_path)
-                content = read_file_content(conn, share_name, smb_file_path)
+                content = read_file_content(
+                    conn,
+                    share_name,
+                    smb_file_path,
+                    file_size=file_size,
+                )
                 if content:
                     local_stats['bytes_read'] += len(content)
+                elif file_size > 0 and not worker_should_stop():
+                    budget = getattr(context, 'scan_budget', None)
+                    budget_exhausted = (
+                        budget is not None
+                        and budget.remaining('bytes_read') == 0
+                    )
+                    if not budget_exhausted:
+                        local_stats['content_read_failures'] = (
+                            local_stats.get('content_read_failures', 0) + 1
+                        )
 
             # Process content if available
             if content:
@@ -1268,11 +1334,26 @@ def scan_share(
             if sensitive_result is not None:
                 sensitive_result['downloaded_file'] = downloaded
 
-            update_partial_snapshot(
-                stats=local_stats,
-                results=local_results,
-                files=local_files,
-            )
+            if _progress_callback is not None:
+                _progress_callback(local_stats, local_results, local_files)
+            else:
+                update_partial_snapshot(
+                    stats=local_stats,
+                    results=local_results,
+                    files=local_files,
+                )
+
+        if _directory_callback is not None:
+            for directory in nested_directories:
+                if not smb_path or smb_path == '/':
+                    child_path = directory.filename
+                else:
+                    child_path = f"{smb_path}/{directory.filename}"
+                _directory_callback(child_path, _depth + 1)
+            return
+
+        if _max_depth is not None and _depth >= _max_depth:
+            return
 
         for directory in nested_directories:
             if shutdown_flag.is_set() or worker_should_stop():
@@ -1292,12 +1373,17 @@ def scan_share(
                 timeout,
                 _visited_paths,
                 _depth + 1,
+                _max_depth,
+                _progress_callback,
+                _directory_callback,
             )
 
     except (ConnectionError, TimeoutError, OSError) as e:
+        local_stats['directory_errors'] = local_stats.get('directory_errors', 0) + 1
         from jesur.utils.logger import log_debug
         log_debug(f"Network error scanning share {share_name}: {compact_exception_message(e)}")
     except Exception as e:
+        local_stats['directory_errors'] = local_stats.get('directory_errors', 0) + 1
         from jesur.utils.logger import log_debug, log_error
         compact_msg = compact_exception_message(e)
         transient_scan_errors = {"NotConnectedError", "SMBTimeout"}
@@ -1312,6 +1398,208 @@ def scan_share(
         else:
             log_error(f"Unexpected error scanning share {share_name}: {compact_msg}")
 
+
+def _empty_file_scan_stats() -> Dict[str, int]:
+    """Return counters owned by one intra-host subtree worker."""
+    return {
+        'hosts_with_smb': 0,
+        'shares_found': 0,
+        'readable_shares': 0,
+        'writable_shares': 0,
+        'files_scanned': 0,
+        'sensitive_files_found': 0,
+        'sensitive_content_found': 0,
+        'bytes_read': 0,
+        'files_downloaded': 0,
+        'content_read_failures': 0,
+        'directory_errors': 0,
+    }
+
+
+def scan_share_parallel(
+    conn: Any,
+    share_name: str,
+    ip: str,
+    local_stats: Dict[str, int],
+    local_results: List[Dict[str, Any]],
+    local_files: List[Dict[str, Any]],
+    *,
+    username: str,
+    password: str,
+    domain: str,
+    is_direct_tcp: bool,
+    per_host_workers: int,
+    lm_hash: Optional[str] = None,
+    nt_hash: Optional[str] = None,
+) -> None:
+    """Scan directories from a shared work queue using independent sessions."""
+    worker_limit = max(1, int(per_host_workers))
+    if worker_limit <= 1:
+        scan_share(
+            conn, share_name, "/", ip, local_stats, local_results, local_files
+        )
+        return
+
+    # Walk a single-child prefix on the existing session. There is no useful
+    # parallel work until a branch is found, and this avoids opening idle SMB
+    # sessions for a flat or chain-shaped share.
+    seen_paths = {'/'}
+    seen_lock = threading.Lock()
+    frontier: List[Tuple[str, int]] = [('/', 0)]
+    while len(frontier) == 1 and not shutdown_flag.is_set() and not worker_should_stop():
+        current_path, current_depth = frontier.pop()
+        discovered: List[Tuple[str, int]] = []
+
+        def collect_child(child_path: str, child_depth: int) -> None:
+            path_key = (normalize_smb_path(child_path) or '').strip('\\')
+            if path_key not in seen_paths:
+                seen_paths.add(path_key)
+                discovered.append((child_path, child_depth))
+
+        scan_share(
+            conn,
+            share_name,
+            current_path,
+            ip,
+            local_stats,
+            local_results,
+            local_files,
+            _depth=current_depth,
+            _directory_callback=collect_child,
+        )
+        frontier = discovered
+
+    if not frontier or shutdown_flag.is_set() or worker_should_stop():
+        update_partial_snapshot(
+            stats=local_stats,
+            results=local_results,
+            files=local_files,
+            force=True,
+        )
+        return
+
+    directory_queue: Queue = Queue()
+    for item in frontier:
+        directory_queue.put(item)
+    worker_count = worker_limit
+    merge_lock = threading.Lock()
+
+    def merge_subtree(
+        subtree_stats: Dict[str, int],
+        subtree_results: List[Dict[str, Any]],
+        subtree_files: List[Dict[str, Any]],
+    ) -> None:
+        with merge_lock:
+            for key, value in subtree_stats.items():
+                if key in local_stats:
+                    local_stats[key] += value
+            local_results.extend(subtree_results)
+            local_files.extend(subtree_files)
+            for key in subtree_stats:
+                subtree_stats[key] = 0
+            subtree_results.clear()
+            subtree_files.clear()
+            update_partial_snapshot(
+                stats=local_stats,
+                results=local_results,
+                files=local_files,
+            )
+
+    def enqueue_directory(child_path: str, child_depth: int) -> None:
+        path_key = (normalize_smb_path(child_path) or '').strip('\\')
+        with seen_lock:
+            if path_key in seen_paths or child_depth > MAX_DIRECTORY_DEPTH:
+                return
+            seen_paths.add(path_key)
+        directory_queue.put((child_path, child_depth))
+
+    def directory_worker(worker_conn: Any) -> None:
+        worker_stats = _empty_file_scan_stats()
+        worker_results: List[Dict[str, Any]] = []
+        worker_files: List[Dict[str, Any]] = []
+        while True:
+            item = directory_queue.get()
+            try:
+                if item is None:
+                    return
+                directory_path, directory_depth = item
+                if shutdown_flag.is_set() or worker_should_stop():
+                    continue
+                scan_share(
+                    worker_conn,
+                    share_name,
+                    directory_path,
+                    ip,
+                    worker_stats,
+                    worker_results,
+                    worker_files,
+                    _depth=directory_depth,
+                    _progress_callback=merge_subtree,
+                    _directory_callback=enqueue_directory,
+                )
+                merge_subtree(worker_stats, worker_results, worker_files)
+            except Exception as e:
+                from jesur.utils.logger import log_error
+                log_error(
+                    f"Directory worker failed on {ip}/{share_name}: "
+                    f"{compact_exception_message(e)}"
+                )
+            finally:
+                directory_queue.task_done()
+
+    def pooled_directory_worker() -> None:
+        worker_conn = connection_pool.get_connection(
+            ip,
+            username,
+            password,
+            domain,
+            is_direct_tcp=is_direct_tcp,
+            timeout=TIMEOUT_SETTINGS['connection'],
+            lm_hash=lm_hash,
+            nt_hash=nt_hash,
+        )
+        if worker_conn is None:
+            return
+        try:
+            directory_worker(worker_conn)
+        finally:
+            connection_pool.release_connection(
+                ip,
+                username,
+                domain,
+                password,
+                lm_hash,
+                nt_hash,
+            )
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        # The already-authenticated session participates as one worker; only
+        # worker_count - 1 extra SMB connections are opened.
+        futures = [executor.submit(directory_worker, conn)]
+        futures.extend(
+            executor.submit(pooled_directory_worker)
+            for _ in range(worker_count - 1)
+        )
+        directory_queue.join()
+        for _ in range(worker_count):
+            directory_queue.put(None)
+        for future in futures:
+            try:
+                future.result()
+            except Exception as e:
+                from jesur.utils.logger import log_error
+                log_error(
+                    f"Subtree worker failed on {ip}/{share_name}: "
+                    f"{compact_exception_message(e)}"
+                )
+
+    update_partial_snapshot(
+        stats=local_stats,
+        results=local_results,
+        files=local_files,
+        force=True,
+    )
+
 def scan_host(
     ip: str,
     target_share: Optional[str] = None,
@@ -1320,7 +1608,8 @@ def scan_host(
     password: str = "",
     domain: str = "WORKGROUP",
     lm_hash: Optional[str] = None,
-    nt_hash: Optional[str] = None
+    nt_hash: Optional[str] = None,
+    per_host_workers: int = 1,
 ) -> Dict[str, Any]:
     """
     Scan a single host for SMB shares and files.
@@ -1334,6 +1623,7 @@ def scan_host(
         domain: SMB domain/workgroup
         lm_hash: LM hash for pass-the-hash authentication (optional)
         nt_hash: NT hash for pass-the-hash authentication (optional)
+        per_host_workers: Independent SMB sessions used for directory subtrees
         
     Returns:
         Dictionary with scan data plus a credential-safe authentication status.
@@ -1348,7 +1638,9 @@ def scan_host(
         'sensitive_files_found': 0,
         'sensitive_content_found': 0,
         'bytes_read': 0,
-        'files_downloaded': 0
+        'files_downloaded': 0,
+        'content_read_failures': 0,
+        'directory_errors': 0,
     }
     
     # Thread-local results and files lists
@@ -1449,7 +1741,21 @@ def scan_host(
                             
                             if perms['read'] and not list_shares_only:
                                 scan_status.update(action="Scanning contents...")
-                                scan_share(conn, share.name, "/", ip, local_stats, local_results, local_files)
+                                scan_share_parallel(
+                                    conn,
+                                    share.name,
+                                    ip,
+                                    local_stats,
+                                    local_results,
+                                    local_files,
+                                    username=username,
+                                    password=password,
+                                    domain=domain,
+                                    is_direct_tcp=(available_port == 445),
+                                    per_host_workers=per_host_workers,
+                                    lm_hash=lm_hash,
+                                    nt_hash=nt_hash,
+                                )
                                 update_partial_snapshot(
                                     stats=local_stats,
                                     results=local_results,
@@ -1489,6 +1795,15 @@ def scan_host(
         security=security_metadata,
         force=True,
     )
+    incomplete_operations = (
+        local_stats.get('content_read_failures', 0)
+        + local_stats.get('directory_errors', 0)
+    )
+    if incomplete_operations and not scan_error:
+        scan_error = (
+            f"Scan incomplete after retries: {incomplete_operations} "
+            "SMB operation(s) could not be completed"
+        )
     # Return stats, results, and files
     return {
         'stats': local_stats,
@@ -1497,4 +1812,5 @@ def scan_host(
         'security': security_metadata,
         'error': scan_error,
         'auth_failed': auth_failed,
+        'partial': bool(incomplete_operations),
     }

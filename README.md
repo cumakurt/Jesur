@@ -455,8 +455,9 @@ JESUR supports a configuration file (`jesur.conf`) for enterprise deployments. A
 [scan]
 network=192.168.1.0/24
 threads=20
+per_host_workers=4
 rate_limit=0
-host_timeout=180
+host_timeout=900
 
 [auth]
 username=guest
@@ -482,7 +483,7 @@ verbose=false
 
 ### Configuration Sections
 
-- **`[scan]`** - Scan parameters (network, threads, timeouts)
+- **`[scan]`** - Scan parameters (network, host concurrency, per-host SMB sessions, timeouts)
 - **`[auth]`** - Authentication credentials
 - **`[filters]`** - File and share filtering options
 - **`[output]`** - Output format and naming
@@ -621,8 +622,11 @@ python3 Jesur.py 192.168.1.0/24 --include-admin-shares
 ### Performance Tuning
 
 ```bash
-# High-speed scanning (50 threads)
+# Many hosts: scan up to 50 hosts concurrently
 python3 Jesur.py 192.168.1.0/24 --threads 50
+
+# One large host/share: scan disjoint directory subtrees over four SMB sessions
+python3 Jesur.py 192.168.1.10 --per-host-workers 4
 
 # Rate-limited scanning (5 IPs/second)
 python3 Jesur.py 192.168.1.0/24 --rate-limit 5
@@ -705,9 +709,10 @@ python3 Jesur.py --geo tr_TR --threads 100 --quiet \
 |--------|-------------|---------|
 | `--share` | Scan specific share | All |
 | `--list-shares` | List shares only | False |
-| `--threads` | Number of threads | Auto (10-100) |
+| `--threads` | Concurrent hosts | Auto (10-100) |
+| `--per-host-workers` | Independent SMB sessions per host (`1` = serial) | 4 |
 | `--rate-limit` | IPs per second | 0 (unlimited) |
-| `--host-timeout` | Per-host timeout (seconds) | 180 |
+| `--host-timeout` | Per-host timeout (seconds) | 900 |
 
 ### Filtering Options
 
@@ -907,6 +912,12 @@ out_download/[IP_ADDRESS]/[filename]
 
 ### Thread Configuration
 
+`--threads` controls host-level concurrency. `--per-host-workers` controls
+parallel directory-subtree scanning inside each host. Each per-host worker owns
+an independent SMB connection; a `pysmb` connection is never shared by threads.
+Use `--per-host-workers 1` to restore serial traversal. Values above the default
+can increase server load and should be raised only after measuring the SMB lab.
+
 ```bash
 # Small network (< 10 hosts)
 --threads 10
@@ -916,6 +927,9 @@ out_download/[IP_ADDRESS]/[filename]
 
 # Large network (> 50 hosts)
 --threads 50-100
+
+# Large share on one/few hosts
+--per-host-workers 4
 ```
 
 ### Rate Limiting
@@ -974,12 +988,15 @@ docker run --rm --network host \
 
 **Slow Scanning**
 ```bash
-# Increase thread count
+# Many hosts: increase host concurrency
 python3 Jesur.py 192.168.1.0/24 --threads 50
+
+# One large share: increase independent sessions (maximum 16)
+python3 Jesur.py 192.168.1.10 --per-host-workers 4
 
 # Docker version
 docker run --rm --network host \
-  jesur:latest 192.168.1.0/24 -u user -p pass --threads 50
+  jesur:latest 192.168.1.10 -u user -p pass --per-host-workers 4
 ```
 
 **Authentication Failures**
