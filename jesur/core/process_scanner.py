@@ -49,6 +49,7 @@ def _empty_scan_payload() -> Dict[str, Any]:
         "error": None,
         "auth_failed": False,
         "partial": False,
+        "timed_out": False,
     }
 
 
@@ -90,6 +91,7 @@ def _scan_process_entry(pipe: Connection, ip: str, kwargs: Dict[str, Any]) -> No
             configure_pattern_file(pattern_file)
 
         data = scan_host(ip=ip, **kwargs)
+        timed_out = worker_deadline is not None and time.monotonic() >= worker_deadline
         payload = {
             "stats": data.get("stats", {}),
             "results": data.get("results", []),
@@ -97,7 +99,8 @@ def _scan_process_entry(pipe: Connection, ip: str, kwargs: Dict[str, Any]) -> No
             "security": data.get("security", {}),
             "error": data.get("error"),
             "auth_failed": bool(data.get("auth_failed")),
-            "partial": bool(data.get("partial") or context.worker_should_stop()),
+            "partial": bool(data.get("partial") or timed_out or context.shutdown_flag.is_set()),
+            "timed_out": timed_out,
         }
         context.update_partial_snapshot(
             stats=payload["stats"],
@@ -309,7 +312,7 @@ def scan_host_with_timeout(ip: str, timeout: int = 120, **kwargs: Any) -> Dict[s
             result["traceback"] = payload["traceback"]
             return result
 
-        return _apply_payload(result, payload, timed_out=timed_out or bool(payload.get("partial")))
+        return _apply_payload(result, payload, timed_out=timed_out or bool(payload.get("timed_out")))
     except (EOFError, OSError) as exc:
         partial = _load_partial(partial_path)
         if partial and (partial.get("results") or partial.get("files")):

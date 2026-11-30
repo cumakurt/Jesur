@@ -167,31 +167,31 @@ def test_authentication_failure_payload_is_not_marked_successful():
     assert result["error"] == "Failed to authenticate as analyst@WORKGROUP"
 
 
-def test_partial_operation_error_is_preserved_for_successful_authentication():
-    result = _apply_payload(
-        {
-            "success": False,
-            "results": [],
-            "files": [],
-            "stats": {},
-            "security": {},
-            "error": None,
-            "auth_failed": False,
-            "partial": False,
-            "timed_out": False,
-        },
-        {
-            "stats": {"content_read_failures": 1},
-            "results": [],
-            "files": [{"path": "notes.txt"}],
-            "security": {},
-            "error": "Scan incomplete after retries",
-            "auth_failed": False,
-            "partial": True,
-        },
-        timed_out=False,
+def test_partial_operation_error_is_preserved_in_parent(monkeypatch):
+    parent_pipe, child_pipe = multiprocessing.Pipe(duplex=False)
+    payload = {
+        "stats": {"directory_errors": 1},
+        "files": [{"path": "notes.txt"}],
+        "error": "Scan stopped after SMB protocol error",
+        "partial": True,
+        "timed_out": False,
+    }
+    process = SimpleNamespace(
+        start=lambda: child_pipe.send(("ok", payload)),
+        is_alive=lambda: False,
+        join=lambda **kwargs: None,
     )
+    mp_context = SimpleNamespace(
+        Pipe=lambda **kwargs: (parent_pipe, child_pipe),
+        Process=lambda **kwargs: process,
+    )
+    monkeypatch.setattr(process_scanner.multiprocessing, "get_context", lambda method: mp_context)
+    monkeypatch.setattr(context, "scan_budget", None)
+
+    result = scan_host_with_timeout("192.0.2.1", timeout=30)
 
     assert result["success"] is True
     assert result["partial"] is True
-    assert result["error"] == "Scan incomplete after retries"
+    assert result["timed_out"] is False
+    assert result["error"] == payload["error"]
+    assert result["files"] == payload["files"]

@@ -12,6 +12,8 @@ from io import BytesIO
 from queue import Queue
 from typing import Optional, Dict, List, Any, Set, Tuple, Callable
 
+from smb.smb_structs import ProtocolError
+
 from jesur.core import context
 from jesur.core.context import scan_status, shutdown_flag, worker_should_stop, update_partial_snapshot
 from jesur.core.connection import connection_pool, retry_on_failure, check_port
@@ -537,6 +539,8 @@ def check_share_permissions(
             permissions['read'] = True
             verbose_print(f"\t\t[+] Read permission granted for {share_name}")
             local_stats['readable_shares'] += 1
+        except ProtocolError:
+            raise
         except Exception as e:
             if _is_access_or_transport_error(e):
                 verbose_print(f"\t\t[-] No read permission for {share_name}: {type(e).__name__}")
@@ -571,6 +575,8 @@ def check_share_permissions(
                     verbose_print(f"\t\t[-] No write permission for {share_name}: {type(e).__name__}")
                 else:
                     verbose_print(f"\t\t[-] Error checking write permission for {share_name}: {type(e).__name__}")
+    except ProtocolError:
+        raise
     except Exception as e:
         from jesur.utils.logger import log_debug
         log_debug(f"Unexpected error in permission check for {share_name}: {e}")
@@ -1378,6 +1384,9 @@ def scan_share(
                 _directory_callback,
             )
 
+    except ProtocolError:
+        # Directory traversal must stop using a session after a decode failure.
+        raise
     except (ConnectionError, TimeoutError, OSError) as e:
         local_stats['directory_errors'] = local_stats.get('directory_errors', 0) + 1
         from jesur.utils.logger import log_debug
@@ -1483,6 +1492,8 @@ def scan_share_parallel(
         directory_queue.put(item)
     worker_count = worker_limit
     merge_lock = threading.Lock()
+    protocol_failed = threading.Event()
+    protocol_error: Optional[ProtocolError] = None
 
     def merge_subtree(
         subtree_stats: Dict[str, int],
@@ -1508,12 +1519,17 @@ def scan_share_parallel(
     def enqueue_directory(child_path: str, child_depth: int) -> None:
         path_key = (normalize_smb_path(child_path) or '').strip('\\')
         with seen_lock:
-            if path_key in seen_paths or child_depth > MAX_DIRECTORY_DEPTH:
+            if (
+                protocol_failed.is_set()
+                or path_key in seen_paths
+                or child_depth > MAX_DIRECTORY_DEPTH
+            ):
                 return
             seen_paths.add(path_key)
-        directory_queue.put((child_path, child_depth))
+            directory_queue.put((child_path, child_depth))
 
     def directory_worker(worker_conn: Any) -> None:
+        nonlocal protocol_error
         worker_stats = _empty_file_scan_stats()
         worker_results: List[Dict[str, Any]] = []
         worker_files: List[Dict[str, Any]] = []
@@ -1523,7 +1539,7 @@ def scan_share_parallel(
                 if item is None:
                     return
                 directory_path, directory_depth = item
-                if shutdown_flag.is_set() or worker_should_stop():
+                if protocol_failed.is_set() or shutdown_flag.is_set() or worker_should_stop():
                     continue
                 scan_share(
                     worker_conn,
@@ -1538,6 +1554,12 @@ def scan_share_parallel(
                     _directory_callback=enqueue_directory,
                 )
                 merge_subtree(worker_stats, worker_results, worker_files)
+            except ProtocolError as e:
+                with seen_lock:
+                    if protocol_error is None:
+                        protocol_error = e
+                        protocol_failed.set()
+                # Keep draining the queue so the coordinator can join all workers.
             except Exception as e:
                 from jesur.utils.logger import log_error
                 log_error(
@@ -1548,6 +1570,8 @@ def scan_share_parallel(
                 directory_queue.task_done()
 
     def pooled_directory_worker() -> None:
+        if protocol_failed.is_set():
+            return
         worker_conn = connection_pool.get_connection(
             ip,
             username,
@@ -1592,6 +1616,9 @@ def scan_share_parallel(
                     f"Subtree worker failed on {ip}/{share_name}: "
                     f"{compact_exception_message(e)}"
                 )
+
+    if protocol_error is not None:
+        raise protocol_error
 
     update_partial_snapshot(
         stats=local_stats,
@@ -1649,6 +1676,7 @@ def scan_host(
     security_metadata: Dict[str, Any] = {}
     scan_error: Optional[str] = None
     auth_failed = False
+    active_share: Optional[str] = None
     
     scan_status.update(ip=ip, action="Scanning ports...")
     
@@ -1735,6 +1763,7 @@ def scan_host(
                             continue
                         
                         if share.type == 0: # Disk
+                            active_share = share.name
                             scan_status.update(share=share.name, action="Checking permissions...")
                             perms = check_share_permissions(conn, share.name, local_stats, timeout=5)
                             verbose_print(f"{share.name:<20} {share_type:<15} {'Yes' if perms['read'] else 'No':<8} {'Yes' if perms['write'] else 'No':<8} {share.comments:<30}", force=True)
@@ -1776,6 +1805,12 @@ def scan_host(
             # mode and caused the parent to count the host as successful.
             scan_error = f"Failed to authenticate as {username}@{domain}"
             auth_failed = True
+    except ProtocolError as e:
+        from jesur.utils.logger import log_error
+        local_stats['directory_errors'] += 1
+        location = f"{ip}/{active_share}" if active_share else ip
+        scan_error = f"Scan stopped after SMB protocol error on {location}: {compact_exception_message(e)}"
+        log_error(scan_error)
     except (ConnectionError, TimeoutError, OSError) as e:
         from jesur.utils.logger import log_debug
         log_debug(f"Network error scanning {ip}: {compact_exception_message(e)}")

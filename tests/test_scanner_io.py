@@ -3,9 +3,14 @@
 import os
 import stat
 import threading
+from types import SimpleNamespace
+
+import pytest
+from smb.smb_structs import ProtocolError
 
 from jesur.core import connection, context, scanner
 from jesur.core.budget import ScanBudget
+from jesur.utils import logger
 
 
 class PermissionConnection:
@@ -512,3 +517,61 @@ def test_scan_host_propagates_authentication_failure_without_password(monkeypatc
     assert result["auth_failed"] is True
     assert result["error"] == "Failed to authenticate as analyst@WORKGROUP"
     assert "do-not-expose" not in result["error"]
+
+
+@pytest.mark.parametrize("workers, fail_on_permission_check", [(1, False), (4, False), (1, True)])
+def test_scan_host_stops_after_directory_protocol_error(monkeypatch, workers, fail_on_permission_check):
+    share_name = "Bilgi İşlem Genel"
+    listed_paths = []
+    released = []
+    errors = []
+
+    class MalformedResponseConnection(PermissionConnection):
+        def listShares(self, **kwargs):
+            return [
+                SimpleNamespace(name=name, type=0, comments="")
+                for name in (share_name, "Other")
+            ]
+
+        def listPath(self, share, path, **kwargs):
+            listed_paths.append((share, path))
+            if path == "/" and not fail_on_permission_check:
+                return []
+            if path == "":
+                return [
+                    SimpleNamespace(filename="notes.zzz", isDirectory=False, file_size=1),
+                    SimpleNamespace(filename="A", isDirectory=True),
+                    SimpleNamespace(filename="B", isDirectory=True),
+                ]
+            raise ProtocolError("Not enough data to decode SMB2 header")
+
+    conn = MalformedResponseConnection()
+    owner = threading.get_ident()
+    monkeypatch.setattr(scanner, "check_port", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        scanner,
+        "connection_pool",
+        SimpleNamespace(
+            get_connection=lambda *args, **kwargs: conn if threading.get_ident() == owner else None,
+            release_connection=lambda *args: released.append(threading.get_ident()),
+        ),
+    )
+    monkeypatch.setattr(scanner, "update_partial_snapshot", lambda **kwargs: None)
+    monkeypatch.setattr(logger, "log_error", errors.append)
+    monkeypatch.setattr(context, "worker_deadline", None)
+    monkeypatch.setattr(context, "scan_budget", None)
+    monkeypatch.setattr(context, "scan_filters", {"download_policy": "none", "max_read_bytes": 0})
+    context.shutdown_flag.clear()
+
+    result = scanner.scan_host("192.0.2.40", per_host_workers=workers)
+
+    expected_paths = ["/"] if fail_on_permission_check else ["/", "", "A"]
+    expected_files = [] if fail_on_permission_check else ["notes.zzz"]
+    assert listed_paths == [(share_name, path) for path in expected_paths]
+    assert released == [owner]
+    assert result["partial"] is True
+    assert result["stats"]["directory_errors"] == 1
+    assert [item["path"] for item in result["files"]] == expected_files
+    assert errors == [result["error"]]
+    assert share_name in result["error"]
+    assert "Not enough data to decode SMB2 header" in result["error"]
