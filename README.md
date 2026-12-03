@@ -59,6 +59,7 @@ JESUR is a comprehensive Python application designed to scan SMB shares across n
 - [Sensitive File Detection](#sensitive-file-detection)
 - [Sensitive Content Detection](#sensitive-content-detection)
 - [Output Formats](#output-formats)
+  - [Example Screenshots](#example-screenshots)
 - [Performance Tuning](#performance-tuning)
 - [Security Notes](#security-notes)
 - [Troubleshooting](#troubleshooting)
@@ -877,6 +878,26 @@ A single unified HTML dashboard is generated:
 - Category filter and pagination for large result sets
 - Local `jesur_logo.png` copy for portable/offline reports
 - Developer footer with project and version information
+
+### Example Screenshots
+
+These examples use synthetic scan results and documentation-only IP addresses.
+
+**HTML report overview**
+
+![JESUR report with summary metrics, SMB security posture, and finding distribution](docs/screenshots/report-overview.png)
+
+**HTML report findings**
+
+![JESUR findings table with search, category filtering, and severity badges](docs/screenshots/report-findings.png)
+
+**Console findings**
+
+![JESUR terminal showing example findings with masked content matches](docs/screenshots/console-findings.png)
+
+**Console scan summary**
+
+![JESUR terminal showing scan statistics and the generated HTML report path](docs/screenshots/console-summary.png)
 
 ### JSON Export
 

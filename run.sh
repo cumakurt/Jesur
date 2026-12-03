@@ -322,17 +322,27 @@ handoff_root_runtime() {
 }
 
 venv_is_valid() {
-    [[ -x "$VENV_DIR/bin/python" ]] || return 1
-    "$VENV_DIR/bin/python" - "$MIN_PYTHON_VERSION" <<'PY' >/dev/null 2>&1
+    [[ -x "$VENV_DIR/bin/python" && -r "$VENV_DIR/bin/activate" ]] || return 1
+    "$VENV_DIR/bin/python" - "$MIN_PYTHON_VERSION" <<'PY' >/dev/null 2>&1 || return 1
 import pathlib
 import sys
 
 minimum = tuple(int(part) for part in sys.argv[1].split("."))
-config = pathlib.Path(sys.prefix, "pyvenv.cfg").read_text()
-isolated = "include-system-site-packages = false" in config.lower()
-valid = sys.prefix != sys.base_prefix and sys.version_info[:2] >= minimum and isolated
+config = {}
+for line in pathlib.Path(sys.prefix, "pyvenv.cfg").read_text().splitlines():
+    key, separator, value = line.partition("=")
+    if separator:
+        config[key.strip().lower()] = value.strip()
+version = ".".join(map(str, sys.version_info[:2]))
+valid = (
+    sys.prefix != sys.base_prefix
+    and sys.version_info[:2] >= minimum
+    and config.get("include-system-site-packages", "").lower() == "false"
+    and ".".join(config.get("version", "").split(".")[:2]) == version
+)
 raise SystemExit(0 if valid else 1)
 PY
+    "$VENV_DIR/bin/python" -m pip --version >/dev/null 2>&1
 }
 
 setup_environment() {
