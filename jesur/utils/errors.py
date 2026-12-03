@@ -6,7 +6,13 @@ Standardized error messages for JESUR.
 def compact_exception_message(exc: BaseException, max_length: int = 200) -> str:
     """Return a bounded single-line exception description safe for logs."""
     exc_type = type(exc).__name__
-    raw_message = str(exc).strip()
+    # pysmb OperationFailure.__str__ appends full SMB packet dumps; prefer the
+    # short message attribute when present.
+    preferred = getattr(exc, "message", None)
+    if isinstance(preferred, str) and preferred.strip():
+        raw_message = preferred.strip()
+    else:
+        raw_message = str(exc).strip()
     if not raw_message:
         return exc_type
     first_line = raw_message.splitlines()[0].strip()
